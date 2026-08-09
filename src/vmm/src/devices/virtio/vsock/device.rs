@@ -413,14 +413,26 @@ where
         // We `kick` it to make guest process `TRANSPORT_RESET_EVENT` event we sent
         // during snapshot creation, and to walk the TX queue once.
         if self.is_activated() {
-            self.pending_event_ack = true;
-
-            info!(
-                "[{:?}:{}] signaling event queue",
-                self.device_type(),
-                self.id()
-            );
-            self.signal_used_queue(EVQ_INDEX).unwrap();
+            // A set `pending_event_ack` means a `TRANSPORT_RESET_EVENT` sits in the
+            // event queue's used ring, not yet acknowledged by the guest: we are
+            // resuming either the VM a snapshot was just taken from, or a VM restored
+            // from a snapshot (the flag is part of the persisted device state). Signal
+            // the event queue so the guest processes the event. (We signal it
+            // host->guest rather than writing its eventfd, which would invoke the
+            // guest's reset-ack path and clear `pending_event_ack` prematurely.)
+            //
+            // On a bare pause/resume no reset event was published, so there is nothing
+            // to signal and the flag must stay clear: arming it here would gate
+            // `process_rx` on an acknowledgment the guest can never send, hanging all
+            // subsequent host-initiated connections.
+            if self.pending_event_ack {
+                info!(
+                    "[{:?}:{}] signaling event queue",
+                    self.device_type(),
+                    self.id()
+                );
+                self.signal_used_queue(EVQ_INDEX).unwrap();
+            }
 
             // Replay the TX queue notification, like the default `VirtioDevice::kick`
             // does for its data queues, so the device processes any TX descriptor the
@@ -431,8 +443,10 @@ where
             // crossed, so without the replay the device never walks the TX queue and
             // every later guest packet stays in it. The event queue is not notified:
             // that would run the guest's reset-ack path and clear `pending_event_ack`.
-            // RX needs no replay: `pending_event_ack` gates it until the guest acks the
-            // reset, which drains RX and re-arms `avail_event`.
+            // RX needs no replay: on the snapshot path `pending_event_ack` gates it
+            // until the guest acks the reset, which drains RX and re-arms
+            // `avail_event`, and on a bare resume the RX queue state was never
+            // disturbed.
             info!(
                 "[{:?}:{}] notifying tx queue",
                 self.device_type(),
@@ -620,27 +634,52 @@ mod tests {
     }
 
     #[test]
-    fn test_kick_when_active_arms_pending_event_ack() {
+    fn test_kick_preserves_armed_pending_event_ack() {
         // Restore path: kick() is invoked after the snapshot is loaded to re-deliver the
-        // TRANSPORT_RESET interrupt. It must arm the RX gate so the post-restore RX/EVQ
-        // race cannot deliver data ahead of the guest ack.
+        // TRANSPORT_RESET interrupt. The RX gate, restored from the snapshot state, must
+        // stay armed so the post-restore RX/EVQ race cannot deliver data ahead of the
+        // guest ack.
         let test_ctx = TestContext::new();
         let mut ctx = test_ctx.create_event_handler_context();
         ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
 
-        ctx.device.pending_event_ack = false;
+        ctx.device.pending_event_ack = true;
         ctx.device.kick();
 
         assert!(
             ctx.device.pending_event_ack,
-            "kick() on an active device must arm the RX gate"
+            "kick() must keep the RX gate armed while a reset ack is outstanding"
         );
 
-        // After kick(), the gate must actually suppress RX delivery.
+        // The gate must actually suppress RX delivery.
         ctx.device.backend.set_pending_rx(true);
         let progressed = ctx.device.process_rx().unwrap();
         assert!(!progressed);
         assert_eq!(ctx.guest_rxvq.used.idx.get(), 0);
+    }
+
+    #[test]
+    fn test_bare_resume_kick_leaves_rx_ungated() {
+        // Bare pause/resume path: no TRANSPORT_RESET was published, so kick() must not
+        // arm the RX gate. Arming it would block RX forever, as the guest never acks an
+        // event it never received, and new host-initiated connections would hang.
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_event_handler_context();
+        ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
+
+        assert!(!ctx.device.pending_event_ack);
+        ctx.device.kick();
+
+        assert!(
+            !ctx.device.pending_event_ack,
+            "kick() must not arm the RX gate when no reset ack is outstanding"
+        );
+
+        // RX delivery must still work after the kick.
+        ctx.device.backend.set_pending_rx(true);
+        let progressed = ctx.device.process_rx().unwrap();
+        assert!(progressed, "RX must flow after a bare resume");
+        assert_eq!(ctx.guest_rxvq.used.idx.get(), 1);
     }
 
     #[test]
@@ -653,6 +692,8 @@ mod tests {
         ctx.mock_activate(test_ctx.mem.clone(), test_ctx.interrupt.clone());
         publish_evq_descriptor(&mut ctx);
         ctx.device.backend.set_pending_rx(false);
+        // A restored device carries the gate its snapshot saved, armed by prepare_save.
+        ctx.device.pending_event_ack = true;
 
         ctx.device.kick();
         // What the event loop does with the queue eventfds `kick` notified.
