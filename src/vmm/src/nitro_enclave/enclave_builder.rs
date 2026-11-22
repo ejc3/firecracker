@@ -744,6 +744,7 @@ mod tests {
                 MachineConfig {
                     mem_backend: Some(MemBackendConfig {
                         backend_type: MemBackendType::SharedMemfd,
+                        write_set_path: None,
                         backend_path: "/x".into(),
                     }),
                     ..Default::default()
