@@ -482,6 +482,7 @@ mod tests {
         let backend = |backend_type| MemBackendConfig {
             backend_path: PathBuf::from("/backend.sock"),
             backend_type,
+            write_set_path: None,
         };
 
         // Only `SharedMemfd` makes sense at boot: `File` and `Uffd` describe how memory is

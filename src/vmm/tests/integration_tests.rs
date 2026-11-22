@@ -378,6 +378,7 @@ fn verify_load_snapshot(
             mem_backend: MemBackendConfig {
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
+                write_set_path: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -402,6 +403,7 @@ fn verify_load_snapshot(
             Some(MemBackendConfig {
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
+                write_set_path: None,
             })
         );
     }
@@ -531,6 +533,7 @@ fn load_paused_microvm(
             mem_backend: MemBackendConfig {
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
+                write_set_path: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -608,6 +611,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             mem_backend: MemBackendConfig {
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
+                write_set_path: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -683,6 +687,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         mem_backend: MemBackendConfig {
             backend_path: memory_file.as_path().to_path_buf(),
             backend_type: MemBackendType::File,
+            write_set_path: None,
         },
         track_dirty_pages: false,
         resume_vm: false,
