@@ -1904,6 +1904,13 @@ definitions:
           4) For UffdMinor, path to the UDS where the handler first supplies
           the private backing-file descriptor, then receives the UFFD control
           payload
+      write_set_path:
+        type: string
+        description: File backend only. A file of `<offset> <length>` lines, in bytes
+          of the memory file, naming the pages the guest is expected to write soon after
+          the restore. Each range is populated writable before the VM runs, so the
+          guest's first write does not take a copy-on-write fault. A file that cannot be
+          read is logged and ignored.
 
   Metrics:
     type: object
