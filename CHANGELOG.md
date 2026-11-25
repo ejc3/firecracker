@@ -189,6 +189,14 @@ and this project adheres to
 
 ### Fixed
 
+- [#6486](https://github.com/firecracker-microvm/firecracker/issues/6486): Fixed
+  the interrupt enable and active state of an aarch64 microVM after a snapshot
+  restore. The saved value was written to the GIC registers that clear bits
+  (`GICD_ICENABLER`, `GICD_ICACTIVER`, `GICR_ICENABLER0`, `GICR_ICACTIVER0`),
+  which cleared nothing the restored state was missing, so every SGI the guest
+  had disabled came back enabled. The complement of the saved value is now
+  written to those registers.
+
 - [#6516](https://github.com/firecracker-microvm/firecracker/issues/6516):
   `seccompiler-bin` now rejects `dword` conditions that use the `ge`, `gt`,
   `le`, `lt` or `ne` operators. Before, these conditions compared all 64 bits of
