@@ -145,6 +145,49 @@ impl UffdHandler {
         self.uffd.read_event()
     }
 
+    /// Resolve the minor fault containing `addr` with `UFFDIO_CONTINUE`.
+    ///
+    /// The returned value is the number of bytes this call installed. A zero-byte result means
+    /// another faulting thread populated the page first and the kernel returned `EEXIST`.
+    pub fn continue_minor(&self, addr: *mut c_void) -> Result<usize, Error> {
+        let page = addr as usize & !(self.page_size - 1);
+        let page_end = page
+            .checked_add(self.page_size)
+            .expect("minor-fault page address overflow");
+        assert!(
+            self.mem_regions.iter().any(|region| {
+                let region_start = region.base_host_virt_addr as usize;
+                region_start
+                    .checked_add(region.size)
+                    .is_some_and(|region_end| page >= region_start && page_end <= region_end)
+            }),
+            "minor fault address {addr:?} is outside the registered guest-memory mappings"
+        );
+
+        let mut total_mapped = 0;
+        while total_mapped < self.page_size {
+            let remaining = self.page_size - total_mapped;
+            let current = (page + total_mapped) as *mut c_void;
+            match self.uffd.r#continue(current, remaining, true) {
+                Ok(mapped) => {
+                    let mapped = usize::try_from(mapped)
+                        .expect("UFFDIO_CONTINUE mapped-byte count exceeds usize");
+                    assert!(
+                        mapped > 0 && mapped <= remaining,
+                        "UFFDIO_CONTINUE returned invalid mapped-byte count {mapped} for a {remaining}-byte range"
+                    );
+                    total_mapped += mapped;
+                }
+                Err(Error::SystemError(errno)) if (errno as i32) == libc::EEXIST => {
+                    return Ok(total_mapped);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(total_mapped)
+    }
+
     pub fn unregister_range(&mut self, start: *mut c_void, end: *mut c_void) {
         assert!(
             (start as usize).is_multiple_of(self.page_size)
