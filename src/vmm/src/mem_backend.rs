@@ -4,10 +4,12 @@
 //! The handshake with a memory backend: Firecracker hands guest memory to an external process
 //! over a Unix domain socket.
 
+use std::io::{self, Write};
 use std::mem::forget;
 use std::os::unix::io::RawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
@@ -41,6 +43,10 @@ pub struct GuestRegionMapping {
     pub page_size_kib: usize,
 }
 
+/// How long the whole handshake message may take to send. A per-write timeout alone lets a
+/// peer that drains a few bytes at a time hold up the restore indefinitely.
+pub(crate) const HANDSHAKE_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Error type for [`Handshake::send`]
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum HandshakeError {
@@ -48,6 +54,120 @@ pub enum HandshakeError {
     Connect(#[from] std::io::Error),
     /// Failed to send file descriptors: {0}
     Send(#[from] vmm_sys_util::errno::Error),
+    /// Failed to send the complete memory backend handshake: {0}
+    SendPayload(std::io::Error),
+    /// Timed out while sending the memory backend handshake.
+    Timeout,
+}
+
+/// The socket operations the handshake makes, so that tests can stand in for a peer that
+/// takes the message a few bytes at a time.
+pub(crate) trait HandshakeSocket {
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()>;
+
+    fn send_with_fds_once(
+        &mut self,
+        payload: &[u8],
+        fds: &[RawFd],
+    ) -> Result<usize, vmm_sys_util::errno::Error>;
+
+    fn write_some(&mut self, payload: &[u8]) -> io::Result<usize>;
+}
+
+impl HandshakeSocket for UnixStream {
+    fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        UnixStream::set_write_timeout(self, timeout)
+    }
+
+    fn send_with_fds_once(
+        &mut self,
+        payload: &[u8],
+        fds: &[RawFd],
+    ) -> Result<usize, vmm_sys_util::errno::Error> {
+        self.send_with_fds(&[payload], fds)
+    }
+
+    fn write_some(&mut self, payload: &[u8]) -> io::Result<usize> {
+        self.write(payload)
+    }
+}
+
+/// Sends `payload` with `fds` attached to its first non-empty part. A Unix stream keeps no
+/// message boundaries, so the send may be short: the rest is written without the fds, all under
+/// one deadline of `timeout`.
+pub(crate) fn send_payload(
+    socket: &mut impl HandshakeSocket,
+    payload: &[u8],
+    fds: &[RawFd],
+    timeout: Duration,
+) -> Result<(), HandshakeError> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(HandshakeError::Timeout)?;
+    socket
+        .set_write_timeout(Some(timeout))
+        .map_err(map_payload_io_error)?;
+    let written = socket.send_with_fds_once(payload, fds).map_err(|error| {
+        if matches!(
+            io::Error::from_raw_os_error(error.errno()).kind(),
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+        ) {
+            HandshakeError::Timeout
+        } else {
+            HandshakeError::Send(error)
+        }
+    })?;
+    if written == 0 {
+        return Err(HandshakeError::SendPayload(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "descriptor-bearing handshake send wrote zero bytes",
+        )));
+    }
+    if written > payload.len() {
+        return Err(HandshakeError::SendPayload(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "descriptor-bearing handshake send reported too many bytes",
+        )));
+    }
+    let mut sent = written;
+    while sent < payload.len() {
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or(HandshakeError::Timeout)?;
+        socket
+            .set_write_timeout(Some(remaining))
+            .map_err(map_payload_io_error)?;
+        match socket.write_some(&payload[sent..]) {
+            Ok(0) => {
+                return Err(HandshakeError::SendPayload(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "handshake write wrote zero bytes",
+                )));
+            }
+            Ok(count) if count > payload.len() - sent => {
+                return Err(HandshakeError::SendPayload(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "handshake write reported too many bytes",
+                )));
+            }
+            Ok(count) => sent += count,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(map_payload_io_error(error)),
+        }
+    }
+    Ok(())
+}
+
+fn map_payload_io_error(error: io::Error) -> HandshakeError {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+    ) {
+        HandshakeError::Timeout
+    } else {
+        HandshakeError::SendPayload(error)
+    }
 }
 
 /// The message Firecracker sends to a memory backend once guest memory is set up: the layout of
@@ -85,13 +205,20 @@ impl Handshake {
     /// memory memfd, depending on the backend), then keeps the connection open for the life of the
     /// process.
     pub fn send(&self, uds_path: &Path, fds: &[RawFd]) -> Result<(), HandshakeError> {
+        let socket = UnixStream::connect(uds_path)?;
+        self.send_on(socket, fds)
+    }
+
+    /// Like [`Handshake::send`], on a connection the caller has already made (a `UffdMinor`
+    /// restore receives the backing file on it first).
+    pub fn send_on(&self, mut socket: UnixStream, fds: &[RawFd]) -> Result<(), HandshakeError> {
         // This is safe to unwrap() because we control the contents of the vector
         // (i.e GuestRegionMapping entries).
         let backend_mappings = serde_json::to_string(&self.regions).unwrap();
 
-        let socket = UnixStream::connect(uds_path)?;
-        socket.send_with_fds(
-            &[backend_mappings.as_bytes()],
+        send_payload(
+            &mut socket,
+            backend_mappings.as_bytes(),
             // The other process gets its own copies of the fds: a userfaultfd to serve our page
             // faults with, the guest memory memfd to read and write our memory through, or
             // both.
@@ -124,6 +251,7 @@ impl Handshake {
             // alive but with no one to serve faults, leading to guest freeze. The memfd stays
             // valid too, so a microVM that only shares its memory keeps running.
             fds,
+            HANDSHAKE_SEND_TIMEOUT,
         )?;
 
         // We prevent Rust from closing the socket file descriptor to avoid a potential race
@@ -177,6 +305,236 @@ mod tests {
 
     use super::*;
     use crate::vstate::memory;
+
+    struct PartialHandshakeSocket {
+        first_write_len: usize,
+        payload: Vec<u8>,
+        sent_fds: Vec<RawFd>,
+        write_timeouts: Vec<Option<Duration>>,
+        remaining_writes: usize,
+        remaining_error: Option<io::ErrorKind>,
+    }
+
+    impl HandshakeSocket for PartialHandshakeSocket {
+        fn set_write_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+            self.write_timeouts.push(timeout);
+            Ok(())
+        }
+
+        fn send_with_fds_once(
+            &mut self,
+            payload: &[u8],
+            fds: &[RawFd],
+        ) -> Result<usize, vmm_sys_util::errno::Error> {
+            let recorded = self.first_write_len.min(payload.len());
+            self.payload.extend_from_slice(&payload[..recorded]);
+            self.sent_fds.extend_from_slice(fds);
+            Ok(self.first_write_len)
+        }
+
+        fn write_some(&mut self, payload: &[u8]) -> io::Result<usize> {
+            self.remaining_writes += 1;
+            if let Some(error_kind) = self.remaining_error {
+                return Err(io::Error::from(error_kind));
+            }
+            self.payload.extend_from_slice(payload);
+            Ok(payload.len())
+        }
+    }
+
+    #[test]
+    fn test_uffd_handshake_completes_partial_send() {
+        let expected = b"complete mappings payload";
+        let sent_fd = 42;
+        let mut socket = PartialHandshakeSocket {
+            first_write_len: 5,
+            payload: Vec::new(),
+            sent_fds: Vec::new(),
+            write_timeouts: Vec::new(),
+            remaining_writes: 0,
+            remaining_error: None,
+        };
+
+        send_payload(
+            &mut socket,
+            expected,
+            &[sent_fd],
+            HANDSHAKE_SEND_TIMEOUT,
+        )
+        .unwrap();
+
+        assert_eq!(socket.payload, expected);
+        assert_eq!(socket.sent_fds, [sent_fd]);
+        // The tail write gets whatever is left of the one deadline.
+        assert_eq!(socket.write_timeouts.len(), 2);
+        assert_eq!(
+            socket.write_timeouts[0],
+            Some(HANDSHAKE_SEND_TIMEOUT)
+        );
+        assert!(socket.write_timeouts[1].unwrap() <= HANDSHAKE_SEND_TIMEOUT);
+        assert_eq!(socket.remaining_writes, 1);
+    }
+
+    #[test]
+    fn test_uffd_handshake_full_send_has_no_plain_tail() {
+        let expected = b"complete mappings payload";
+        let sent_fd = 42;
+        let mut socket = PartialHandshakeSocket {
+            first_write_len: expected.len(),
+            payload: Vec::new(),
+            sent_fds: Vec::new(),
+            write_timeouts: Vec::new(),
+            remaining_writes: 0,
+            remaining_error: None,
+        };
+
+        send_payload(
+            &mut socket,
+            expected,
+            &[sent_fd],
+            HANDSHAKE_SEND_TIMEOUT,
+        )
+        .unwrap();
+
+        assert_eq!(socket.payload, expected);
+        assert_eq!(socket.sent_fds, [sent_fd]);
+        assert_eq!(socket.remaining_writes, 0);
+    }
+
+    #[test]
+    fn test_uffd_handshake_rejects_invalid_send_lengths() {
+        let expected = b"complete mappings payload";
+        for (first_write_len, error_kind) in [
+            (0, io::ErrorKind::WriteZero),
+            (expected.len() + 1, io::ErrorKind::InvalidData),
+        ] {
+            let mut socket = PartialHandshakeSocket {
+                first_write_len,
+                payload: Vec::new(),
+                sent_fds: Vec::new(),
+                write_timeouts: Vec::new(),
+                remaining_writes: 0,
+                remaining_error: None,
+            };
+
+            let error = send_payload(
+                &mut socket,
+                expected,
+                &[42],
+                HANDSHAKE_SEND_TIMEOUT,
+            )
+            .unwrap_err();
+
+            assert!(matches!(
+                error,
+                HandshakeError::SendPayload(error) if error.kind() == error_kind
+            ));
+            assert_eq!(socket.sent_fds, [42]);
+            assert_eq!(socket.remaining_writes, 0);
+        }
+    }
+
+    #[test]
+    fn test_uffd_handshake_propagates_plain_tail_error() {
+        let expected = b"complete mappings payload";
+        let mut socket = PartialHandshakeSocket {
+            first_write_len: 5,
+            payload: Vec::new(),
+            sent_fds: Vec::new(),
+            write_timeouts: Vec::new(),
+            remaining_writes: 0,
+            remaining_error: Some(io::ErrorKind::BrokenPipe),
+        };
+
+        let error = send_payload(
+            &mut socket,
+            expected,
+            &[42],
+            HANDSHAKE_SEND_TIMEOUT,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            HandshakeError::SendPayload(error)
+                if error.kind() == io::ErrorKind::BrokenPipe
+        ));
+        assert_eq!(socket.payload, &expected[..5]);
+        assert_eq!(socket.sent_fds, [42]);
+        assert_eq!(socket.remaining_writes, 1);
+    }
+
+    #[test]
+    fn test_uffd_handshake_bounds_the_whole_send() {
+        // A peer that drains one byte at a time never trips a per-write timeout, so the deadline
+        // has to cover the whole mappings reply.
+        struct SlowTailSocket {
+            tail_writes: usize,
+        }
+
+        impl HandshakeSocket for SlowTailSocket {
+            fn set_write_timeout(&mut self, _timeout: Option<Duration>) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn send_with_fds_once(
+                &mut self,
+                _payload: &[u8],
+                _fds: &[RawFd],
+            ) -> Result<usize, vmm_sys_util::errno::Error> {
+                Ok(1)
+            }
+
+            fn write_some(&mut self, _payload: &[u8]) -> io::Result<usize> {
+                self.tail_writes += 1;
+                std::thread::sleep(Duration::from_millis(2));
+                Ok(1)
+            }
+        }
+
+        let payload = vec![b'x'; 1000];
+        let mut socket = SlowTailSocket { tail_writes: 0 };
+        let error =
+            send_payload(&mut socket, &payload, &[42], Duration::from_millis(20)).unwrap_err();
+
+        assert!(
+            matches!(error, HandshakeError::Timeout),
+            "{error}"
+        );
+        assert!(
+            socket.tail_writes < payload.len() - 1,
+            "{} tail writes",
+            socket.tail_writes
+        );
+    }
+
+    #[test]
+    fn test_uffd_handshake_maps_write_timeout() {
+        let expected = b"complete mappings payload";
+        let mut socket = PartialHandshakeSocket {
+            first_write_len: 5,
+            payload: Vec::new(),
+            sent_fds: Vec::new(),
+            write_timeouts: Vec::new(),
+            remaining_writes: 0,
+            remaining_error: Some(io::ErrorKind::TimedOut),
+        };
+
+        let error = send_payload(
+            &mut socket,
+            expected,
+            &[42],
+            HANDSHAKE_SEND_TIMEOUT,
+        )
+        .unwrap_err();
+
+        assert!(matches!(
+            error,
+            HandshakeError::Timeout
+        ));
+        assert_eq!(socket.sent_fds, [42]);
+        assert_eq!(socket.remaining_writes, 1);
+    }
 
     #[test]
     fn test_handshake_new() {

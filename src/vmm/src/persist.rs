@@ -7,12 +7,15 @@ use std::fmt::Debug;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::io::AsRawFd;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use crate::utils::Version;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
+use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 #[cfg(target_arch = "aarch64")]
 use crate::arch::aarch64::vcpu::get_manufacturer_id_from_host;
@@ -41,11 +44,30 @@ use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
 use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, MemBackendType};
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
-    self, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking, MemoryError,
+    self, BackingFileSystem, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking,
+    MemoryError,
 };
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
 use crate::{EventManager, Vmm, vstate};
+
+// The existing fcvm wire greeting is declared protocol V1 here. Any incompatible future
+// handshake must use a new magic rather than accepting ambiguous payloads on this stream.
+const UFFD_MINOR_BACKING_HELLO_V1: &[u8] = b"FCVM_UFFD_MINOR_BACKING";
+const UFFD_MINOR_BACKING_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+// `userfaultfd` 0.9 exposes MINOR registration but not these Linux UAPI capability-probe bits.
+// Keep the values pinned to include/uapi/linux/userfaultfd.h in Linux v7.0.
+const UFFD_FEATURE_MINOR_HUGETLBFS: u64 = 1 << 9;
+const UFFD_FEATURE_MINOR_SHMEM: u64 = 1 << 10;
+
+fn uffd_minor_required_features(huge_pages: HugePageConfig) -> FeatureFlags {
+    let backing_feature = if huge_pages.is_hugetlbfs() {
+        UFFD_FEATURE_MINOR_HUGETLBFS
+    } else {
+        UFFD_FEATURE_MINOR_SHMEM
+    };
+    FeatureFlags::EVENT_REMOVE | FeatureFlags::from_bits_retain(backing_feature)
+}
 
 /// Holds information related to the VM that is not part of VmState.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -491,6 +513,13 @@ pub fn restore_from_snapshot(
             vm_resources.machine_config.huge_pages,
         )
         .map_err(RestoreFromSnapshotGuestMemoryError::SharedMemfd)?,
+        MemBackendType::UffdMinor => guest_memory_from_uffd_minor(
+            mem_backend_path,
+            mem_state,
+            track_dirty_pages,
+            vm_resources.machine_config.huge_pages,
+        )
+        .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
     };
     builder::build_microvm_from_snapshot(
         instance_info,
@@ -624,6 +653,25 @@ pub enum GuestMemoryFromUffdError {
     Register(userfaultfd::Error),
     /// {0}
     Handshake(#[from] HandshakeError),
+    /// Failed to connect to or read from the UFFD minor-backing UDS: {0}
+    Connect(#[from] std::io::Error),
+    /// Failed to receive the UFFD minor backing file descriptor: {0}
+    Receive(vmm_sys_util::errno::Error),
+    /// The UFFD handler did not send a guest memory backing file descriptor.
+    NoBackingFile,
+    /// The UFFD handler sent an invalid minor-backing protocol greeting.
+    InvalidBackingHandshake,
+    /// Timed out while receiving the UFFD minor-backing protocol greeting.
+    BackingHandshakeTimeout,
+    /// Failed to inspect the UFFD minor backing file: {0}
+    BackingFileStat(std::io::Error),
+    /// UFFD minor backing on {file_system} does not match huge_pages {huge_pages:?}.
+    BackingFileMismatch {
+        /// The page configuration the restore resolved to.
+        huge_pages: HugePageConfig,
+        /// The filesystem holding the handler's backing file.
+        file_system: BackingFileSystem,
+    },
 }
 
 /// Creates anonymous guest memory for a restore served by a page fault handler. The handler at
@@ -686,13 +734,212 @@ fn register_uffd(guest_memory: &[GuestRegionMmap]) -> Result<Uffd, GuestMemoryFr
     Ok(uffd)
 }
 
+/// Restores guest memory from a handler-supplied shared backing file.
+///
+/// Firecracker connects once to `mem_uds_path`. The handler first sends the backing file
+/// descriptor on that connection. Firecracker maps every memory region `MAP_PRIVATE`, registers
+/// the mappings with `UFFDIO_REGISTER_MODE_MINOR`, and replies with the standard mappings JSON
+/// and userfaultfd on the same connection. `UFFDIO_CONTINUE` then maps clean page-cache folios
+/// read-only; guest writes use normal copy-on-write memory and never modify the backing file.
+fn guest_memory_from_uffd_minor(
+    mem_uds_path: &Path,
+    mem_state: &GuestMemoryState,
+    track_dirty_pages: bool,
+    huge_pages: HugePageConfig,
+) -> Result<(Vec<GuestRegionMmap>, Option<Uffd>), GuestMemoryFromUffdError> {
+    let socket = UnixStream::connect(mem_uds_path)?;
+
+    let backing = receive_uffd_minor_backing(&socket)?;
+
+    // A hugetlbfs private mapping must reserve its CoW backing up front. Without a
+    // reservation, pool exhaustion surfaces as SIGBUS after the guest has started. Reserving
+    // converts it to a clean ENOMEM during restore and guarantees admitted guests can CoW every
+    // page. Regular shmem mappings retain MAP_NORESERVE because their CoW pages are reclaimable
+    // anonymous memory.
+    let guest_memory = map_uffd_minor_backing(backing, mem_state, track_dirty_pages, huge_pages)?;
+
+    let mut uffd_builder = UffdBuilder::new();
+    uffd_builder.require_features(uffd_minor_required_features(huge_pages));
+    let uffd = uffd_builder
+        .close_on_exec(true)
+        .non_blocking(true)
+        // KVM and vhost fault guest memory from kernel context. USER_MODE_ONLY would make
+        // those faults fail with EFAULT instead of being delivered to the handler.
+        .user_mode_only(false)
+        .create()
+        .map_err(GuestMemoryFromUffdError::Create)?;
+
+    register_uffd_minor_regions(&uffd, &guest_memory)
+        .map_err(GuestMemoryFromUffdError::Register)?;
+
+    Handshake::new(guest_memory.iter(), huge_pages).send_on(socket, &[uffd.as_raw_fd()])?;
+
+    Ok((guest_memory, Some(uffd)))
+}
+
+fn receive_uffd_minor_backing(socket: &UnixStream) -> Result<File, GuestMemoryFromUffdError> {
+    receive_uffd_minor_backing_with_timeout(socket, UFFD_MINOR_BACKING_HANDSHAKE_TIMEOUT)
+}
+
+fn receive_uffd_minor_backing_with_timeout(
+    socket: &UnixStream,
+    timeout: Duration,
+) -> Result<File, GuestMemoryFromUffdError> {
+    let previous_timeout = socket.read_timeout()?;
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .ok_or(GuestMemoryFromUffdError::BackingHandshakeTimeout)?;
+
+    let result = (|| {
+        // One extra byte makes an overlong greeting fail closed instead of accepting a valid
+        // prefix. UnixStream does not preserve sendmsg boundaries, so accumulate fragments while
+        // retaining the descriptor delivered with any one of them.
+        let mut hello = [0u8; UFFD_MINOR_BACKING_HELLO_V1.len() + 1];
+        let mut hello_len = 0;
+        let mut backing = None;
+
+        loop {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(GuestMemoryFromUffdError::BackingHandshakeTimeout)?;
+            socket.set_read_timeout(Some(remaining))?;
+
+            let (fragment_len, fragment_backing) =
+                match socket.recv_with_fd(&mut hello[hello_len..]) {
+                    Ok(fragment) => fragment,
+                    Err(err)
+                        if matches!(
+                            io::Error::from_raw_os_error(err.errno()).kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(GuestMemoryFromUffdError::BackingHandshakeTimeout);
+                    }
+                    Err(err) => return Err(GuestMemoryFromUffdError::Receive(err)),
+                };
+
+            if let Some(fragment_backing) = fragment_backing {
+                if backing.is_some() {
+                    return Err(GuestMemoryFromUffdError::InvalidBackingHandshake);
+                }
+                backing = Some(fragment_backing);
+            }
+
+            hello_len += fragment_len;
+            if hello_len > UFFD_MINOR_BACKING_HELLO_V1.len()
+                || hello[..hello_len] != UFFD_MINOR_BACKING_HELLO_V1[..hello_len]
+            {
+                return Err(GuestMemoryFromUffdError::InvalidBackingHandshake);
+            }
+            if fragment_len == 0 || hello_len == UFFD_MINOR_BACKING_HELLO_V1.len() {
+                break;
+            }
+        }
+
+        let backing = backing.ok_or(GuestMemoryFromUffdError::NoBackingFile)?;
+        if hello_len != UFFD_MINOR_BACKING_HELLO_V1.len() {
+            return Err(GuestMemoryFromUffdError::InvalidBackingHandshake);
+        }
+        Ok(backing)
+    })();
+
+    let restore_result = socket.set_read_timeout(previous_timeout);
+    match (result, restore_result) {
+        (Ok(backing), Ok(())) => Ok(backing),
+        (Err(err), _) => Err(err),
+        (Ok(_), Err(err)) => Err(GuestMemoryFromUffdError::Connect(err)),
+    }
+}
+
+fn map_uffd_minor_backing(
+    backing: File,
+    mem_state: &GuestMemoryState,
+    track_dirty_pages: bool,
+    huge_pages: HugePageConfig,
+) -> Result<Vec<GuestRegionMmap>, GuestMemoryFromUffdError> {
+    check_uffd_minor_backing(&backing, huge_pages)?;
+    Ok(memory::uffd_minor_backing(
+        backing,
+        &mem_state.regions(),
+        track_dirty_pages,
+        huge_pages,
+    )?)
+}
+
+/// Firecracker maps the handler's backing file as given, while the userfaultfd feature, the
+/// copy-on-write reservation and the page size in the mappings reply all follow `huge_pages`.
+/// A hugetlbfs backing with 4 KiB pages leaves faults the handler cannot resolve, since
+/// `UFFDIO_CONTINUE` on a 4 KiB range fails with `EINVAL`, and a shmem backing with 2M pages
+/// works only when the kernel happens to 2 MiB-align the mapping. Require hugetlbfs with the
+/// matching page size exactly when `huge_pages` selects hugetlbfs, and shmem otherwise.
+fn check_uffd_minor_backing(
+    backing: &File,
+    huge_pages: HugePageConfig,
+) -> Result<(), GuestMemoryFromUffdError> {
+    let file_system =
+        BackingFileSystem::of(backing).map_err(GuestMemoryFromUffdError::BackingFileStat)?;
+    let matches = if huge_pages.is_hugetlbfs() {
+        file_system.hugetlbfs_page_size() == u64::try_from(huge_pages.page_size()).ok()
+    } else {
+        file_system.is_shmem()
+    };
+    if matches {
+        Ok(())
+    } else {
+        Err(GuestMemoryFromUffdError::BackingFileMismatch {
+            huge_pages,
+            file_system,
+        })
+    }
+}
+
+trait UffdRegistrar {
+    type Error;
+
+    fn register_with_mode(
+        &self,
+        address: *mut libc::c_void,
+        len: usize,
+        mode: userfaultfd::RegisterMode,
+    ) -> Result<(), Self::Error>;
+}
+
+impl UffdRegistrar for Uffd {
+    type Error = userfaultfd::Error;
+
+    fn register_with_mode(
+        &self,
+        address: *mut libc::c_void,
+        len: usize,
+        mode: userfaultfd::RegisterMode,
+    ) -> Result<(), Self::Error> {
+        Uffd::register_with_mode(self, address, len, mode).map(|_| ())
+    }
+}
+
+fn register_uffd_minor_regions<R: UffdRegistrar>(
+    registrar: &R,
+    guest_memory: &[GuestRegionMmap],
+) -> Result<(), R::Error> {
+    for mem_region in guest_memory {
+        registrar.register_with_mode(
+            mem_region.as_ptr().cast(),
+            mem_region.size(),
+            userfaultfd::RegisterMode::MINOR,
+        )?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
     use std::os::unix::fs::FileExt;
     use std::os::unix::net::UnixListener;
     use std::path::PathBuf;
 
-    use vm_memory::{Bytes, MemoryRegionAddress};
+    use vm_memory::{Bytes, GuestAddress, MemoryRegionAddress};
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
@@ -706,6 +953,7 @@ mod tests {
         insert_balloon_device, insert_block_devices, insert_net_device, insert_pmem_devices,
         insert_virtio_mem_device, insert_vsock_device,
     };
+
     #[cfg(target_arch = "aarch64")]
     use crate::construct_kvm_mpidrs;
     use crate::devices::virtio::block::CacheType;
@@ -1120,5 +1368,282 @@ mod tests {
         assert!(uffd.is_some());
         assert_eq!(files.len(), 1);
         assert!(!files[0].metadata().unwrap().file_type().is_file());
+    }
+
+    #[test]
+    fn test_uffd_minor_requires_matching_backing_feature() {
+        // These independent literals come from Linux's UAPI, not the production constants:
+        // UFFD_FEATURE_MINOR_HUGETLBFS is bit 9 and UFFD_FEATURE_MINOR_SHMEM is bit 10.
+        let event_remove = FeatureFlags::EVENT_REMOVE.bits();
+        assert_eq!(
+            uffd_minor_required_features(HugePageConfig::None).bits(),
+            event_remove | (1_u64 << 10)
+        );
+        assert_eq!(
+            uffd_minor_required_features(HugePageConfig::Transparent).bits(),
+            event_remove | (1_u64 << 10)
+        );
+        assert_eq!(
+            uffd_minor_required_features(HugePageConfig::Hugetlbfs2M).bits(),
+            event_remove | (1_u64 << 9)
+        );
+    }
+
+    #[test]
+    fn test_uffd_minor_same_stream_backing_and_reply() {
+        let (firecracker, handler) = UnixStream::pair().unwrap();
+        let mem_size = 0x20_000usize;
+        let backing = memory::test_utils::test_memfd(mem_size, false, 0x5a);
+        handler
+            .send_with_fd(UFFD_MINOR_BACKING_HELLO_V1, backing.as_raw_fd())
+            .unwrap();
+
+        let received = receive_uffd_minor_backing(&firecracker).unwrap();
+        let mem_state = GuestMemoryState {
+            regions: vec![GuestMemoryRegionState {
+                base_address: 0,
+                size: mem_size,
+                region_type: GuestRegionType::Dram,
+                plugged: vec![true],
+            }],
+        };
+        let guest_memory =
+            map_uffd_minor_backing(received, &mem_state, false, HugePageConfig::None).unwrap();
+        let mappings = Handshake::new(guest_memory.iter(), HugePageConfig::None).regions;
+
+        Handshake::new(guest_memory.iter(), HugePageConfig::None)
+            .send_on(firecracker, &[std::io::stdin().as_raw_fd()])
+            .unwrap();
+
+        let mut reply = [0u8; 4096];
+        let (reply_len, uffd_fd) = handler.recv_with_fd(&mut reply).unwrap();
+        assert!(uffd_fd.is_some());
+        let decoded: Vec<crate::mem_backend::GuestRegionMapping> =
+            serde_json::from_slice(&reply[..reply_len]).unwrap();
+        assert_eq!(decoded, mappings);
+
+        let mut restored = vec![0; mem_size];
+        guest_memory[0]
+            .read(&mut restored, MemoryRegionAddress(0))
+            .unwrap();
+        assert!(restored.iter().all(|byte| *byte == 0x5a));
+    }
+
+    fn wait_until_socket_input_is_drained(socket: &UnixStream) {
+        let deadline = Instant::now() + Duration::from_secs(1);
+        loop {
+            let mut queued_bytes: libc::c_int = 0;
+            // SAFETY: `socket` owns a valid Unix socket descriptor and `queued_bytes` points to
+            // writable storage of the type required by FIONREAD.
+            let result = unsafe {
+                libc::ioctl(
+                    socket.as_raw_fd(),
+                    libc::FIONREAD,
+                    std::ptr::addr_of_mut!(queued_bytes),
+                )
+            };
+            assert_eq!(result, 0, "FIONREAD failed: {}", io::Error::last_os_error());
+            if queued_bytes == 0 {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "receiver did not consume the first greeting fragment"
+            );
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn test_uffd_minor_accepts_fragmented_greeting() {
+        let (firecracker, mut handler) = UnixStream::pair().unwrap();
+        let observer = firecracker.try_clone().unwrap();
+        let backing = TempFile::new().unwrap().into_file();
+        backing.set_len(0x20_000).unwrap();
+        let split = UFFD_MINOR_BACKING_HELLO_V1.len() / 2;
+
+        handler
+            .send_with_fd(&UFFD_MINOR_BACKING_HELLO_V1[..split], backing.as_raw_fd())
+            .unwrap();
+        let receiver = std::thread::spawn(move || receive_uffd_minor_backing(&firecracker));
+
+        // Wait for recvmsg to consume the descriptor-bearing fragment before sending the rest.
+        // This makes the stream fragmentation deterministic instead of depending on scheduling.
+        wait_until_socket_input_is_drained(&observer);
+        handler
+            .write_all(&UFFD_MINOR_BACKING_HELLO_V1[split..])
+            .unwrap();
+
+        let received = receiver.join().unwrap().unwrap();
+        assert_eq!(received.metadata().unwrap().len(), 0x20_000);
+        assert_eq!(observer.read_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn test_uffd_minor_backing_handshake_times_out() {
+        let (firecracker, _handler) = UnixStream::pair().unwrap();
+        let previous_timeout = Duration::from_secs(7);
+        firecracker
+            .set_read_timeout(Some(previous_timeout))
+            .unwrap();
+
+        assert!(matches!(
+            receive_uffd_minor_backing_with_timeout(&firecracker, Duration::from_millis(10)),
+            Err(GuestMemoryFromUffdError::BackingHandshakeTimeout)
+        ));
+        assert_eq!(firecracker.read_timeout().unwrap(), Some(previous_timeout));
+    }
+
+    #[test]
+    fn test_uffd_minor_rejects_missing_backing_fd() {
+        let (firecracker, mut handler) = UnixStream::pair().unwrap();
+        handler.write_all(UFFD_MINOR_BACKING_HELLO_V1).unwrap();
+        assert!(matches!(
+            receive_uffd_minor_backing(&firecracker),
+            Err(GuestMemoryFromUffdError::NoBackingFile)
+        ));
+    }
+
+    #[test]
+    fn test_uffd_minor_rejects_invalid_or_overlong_greeting() {
+        for greeting in [
+            b"NOT_FCVM_UFFD_MINOR".as_slice(),
+            b"FCVM_UFFD_MINOR_BACKING!".as_slice(),
+        ] {
+            let (firecracker, handler) = UnixStream::pair().unwrap();
+            let backing = TempFile::new().unwrap().into_file();
+            handler.send_with_fd(greeting, backing.as_raw_fd()).unwrap();
+            assert!(matches!(
+                receive_uffd_minor_backing(&firecracker),
+                Err(GuestMemoryFromUffdError::InvalidBackingHandshake)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_uffd_minor_backing_must_match_huge_pages() {
+        const HUGE_PAGE: usize = 2 << 20;
+        // A hugetlbfs case holds one huge page for the memfd and, when it maps, one reserved for
+        // the private copy-on-write. Without them only the shmem cases run.
+        let huge_pages_lock = memory::test_utils::lock_free_huge_pages(2);
+        let mem_state = GuestMemoryState {
+            regions: vec![GuestMemoryRegionState {
+                base_address: 0,
+                size: HUGE_PAGE,
+                region_type: GuestRegionType::Dram,
+                plugged: vec![true],
+            }],
+        };
+
+        // hugetlbfs with 4 KiB pages leaves faults the handler cannot resolve, and shmem with 2M
+        // pages only works when the kernel happens to 2 MiB-align the mapping.
+        for (hugetlbfs_backing, huge_pages) in [
+            (true, HugePageConfig::None),
+            (true, HugePageConfig::Transparent),
+            (false, HugePageConfig::Hugetlbfs2M),
+        ] {
+            if hugetlbfs_backing && huge_pages_lock.is_none() {
+                continue;
+            }
+            let backing = memory::test_utils::test_memfd(HUGE_PAGE, hugetlbfs_backing, 0x5a);
+            let error = map_uffd_minor_backing(backing, &mem_state, false, huge_pages)
+                .expect_err("a backing that does not match huge_pages must be rejected");
+            assert!(
+                matches!(error, GuestMemoryFromUffdError::BackingFileMismatch { .. })
+                    && error.to_string().contains("does not match"),
+                "hugetlbfs_backing={hugetlbfs_backing} huge_pages={huge_pages:?}: {error}"
+            );
+        }
+
+        for (hugetlbfs_backing, huge_pages) in [
+            (false, HugePageConfig::None),
+            (false, HugePageConfig::Transparent),
+            (true, HugePageConfig::Hugetlbfs2M),
+        ] {
+            if hugetlbfs_backing && huge_pages_lock.is_none() {
+                continue;
+            }
+            let backing = memory::test_utils::test_memfd(HUGE_PAGE, hugetlbfs_backing, 0x5a);
+            map_uffd_minor_backing(backing, &mem_state, false, huge_pages).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_uffd_minor_rejects_undersized_backing() {
+        let backing = memory::test_utils::test_memfd(0x1000, false, 0);
+        let mem_state = GuestMemoryState {
+            regions: vec![GuestMemoryRegionState {
+                base_address: 0,
+                size: 0x2000,
+                region_type: GuestRegionType::Dram,
+                plugged: vec![true],
+            }],
+        };
+        assert!(matches!(
+            map_uffd_minor_backing(backing, &mem_state, false, HugePageConfig::None),
+            Err(GuestMemoryFromUffdError::Restore(
+                MemoryError::OffsetTooLarge
+            ))
+        ));
+    }
+
+    #[test]
+    fn test_uffd_minor_registration_mode_and_error_propagation() {
+        struct RecordingRegistrar {
+            calls: RefCell<Vec<(usize, usize, userfaultfd::RegisterMode)>>,
+            fail_at: Option<usize>,
+        }
+
+        impl UffdRegistrar for RecordingRegistrar {
+            type Error = &'static str;
+
+            fn register_with_mode(
+                &self,
+                address: *mut libc::c_void,
+                len: usize,
+                mode: userfaultfd::RegisterMode,
+            ) -> Result<(), Self::Error> {
+                let mut calls = self.calls.borrow_mut();
+                let index = calls.len();
+                calls.push((address as usize, len, mode));
+                if self.fail_at == Some(index) {
+                    Err("register failed")
+                } else {
+                    Ok(())
+                }
+            }
+        }
+
+        let guest_memory = memory::anonymous(
+            &[(GuestAddress(0), 0x1000), (GuestAddress(0x2000), 0x2000)],
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        let registrar = RecordingRegistrar {
+            calls: RefCell::new(Vec::new()),
+            fail_at: None,
+        };
+        register_uffd_minor_regions(&registrar, &guest_memory).unwrap();
+        let calls = registrar.calls.borrow();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, 0x1000);
+        assert_eq!(calls[1].1, 0x2000);
+        assert!(
+            calls
+                .iter()
+                .all(|(_, _, mode)| *mode == userfaultfd::RegisterMode::MINOR)
+        );
+        drop(calls);
+
+        let failing = RecordingRegistrar {
+            calls: RefCell::new(Vec::new()),
+            fail_at: Some(1),
+        };
+        assert_eq!(
+            register_uffd_minor_regions(&failing, &guest_memory),
+            Err("register failed")
+        );
+        assert_eq!(failing.calls.borrow().len(), 2);
     }
 }

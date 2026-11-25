@@ -1160,6 +1160,7 @@ class Microvm:
         huge_pages: Optional[HugePagesConfig] = None,
         uffd_handler_name: str = None,
         mem_backend: bool = False,
+        uffd_backend_type: str = "Uffd",
     ):
         """Restore a snapshot
 
@@ -1170,15 +1171,18 @@ class Microvm:
         With `uffd_handler_name`, guest memory is populated by that example
         handler through UFFD. With `mem_backend` as well, the restore uses
         `backend_type: SharedMemfd`: the handler additionally receives the
-        guest memory memfd.
+        guest memory memfd. `uffd_backend_type` selects `Uffd` or `UffdMinor`
+        for a restore through the handler without `mem_backend`.
         """
         self.backend.require_restore_support()
 
         jailed_snapshot = snapshot.copy_to_chroot(Path(self.chroot()))
 
-        backend_type = "SharedMemfd" if mem_backend else "Uffd"
+        assert uffd_backend_type in ("Uffd", "UffdMinor")
+        backend_type = "SharedMemfd" if mem_backend else uffd_backend_type
         if mem_backend:
             assert uffd_handler_name, "a memory backend needs a handler"
+            assert uffd_backend_type == "Uffd", "SharedMemfd and UffdMinor exclude each other"
         if uffd_handler_name:
             self.uffd_handler = spawn_pf_handler(
                 self,
@@ -1484,6 +1488,7 @@ class MicroVMFactory:
         uffd_handler_name=None,
         clock_realtime=False,
         mem_backend=False,
+        uffd_backend_type="Uffd",
     ):
         """Build a microvm from a snapshot
 
@@ -1498,6 +1503,7 @@ class MicroVMFactory:
             uffd_handler_name=uffd_handler_name,
             clock_realtime=clock_realtime,
             mem_backend=mem_backend,
+            uffd_backend_type=uffd_backend_type,
         )
         return vm
 
