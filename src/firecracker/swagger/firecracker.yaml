@@ -1890,6 +1890,7 @@ definitions:
           - File
           - Uffd
           - SharedMemfd
+          - UffdMinor
       backend_path:
         type: string
         description: Based on 'backend_type' it is either
@@ -1900,6 +1901,9 @@ definitions:
           3) Path to the UDS where a process is listening for the same control
           payload and either, at boot, only the memfd backing guest memory or,
           on snapshot restore, the UFFD followed by the memfd
+          4) For UffdMinor, path to the UDS where the handler first supplies
+          the private backing-file descriptor, then receives the UFFD control
+          payload
 
   Metrics:
     type: object
