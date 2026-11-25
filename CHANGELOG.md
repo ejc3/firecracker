@@ -232,6 +232,13 @@ and this project adheres to
   reports on aarch64. Firecracker now restores the virtual counter and, if
   saved, the physical counter on aarch64, or kvmclock and the TSC on x86_64.
   Loads with `clock_realtime: true` skip this second restore.
+- [#6486](https://github.com/firecracker-microvm/firecracker/issues/6486): Fixed
+  the interrupt enable and active state of an aarch64 microVM after a snapshot
+  restore. The saved value was written to the GIC registers that clear bits
+  (`GICD_ICENABLER`, `GICD_ICACTIVER`, `GICR_ICENABLER0`, `GICR_ICACTIVER0`),
+  which cleared nothing the restored state was missing, so every SGI the guest
+  had disabled came back enabled. The complement of the saved value is now
+  written to those registers.
 
 - [#6302](https://github.com/firecracker-microvm/firecracker/issues/6302): Fixed
   AMX tile state being lost after a snapshot restore. The IA32_XFD and
