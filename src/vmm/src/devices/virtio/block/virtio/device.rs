@@ -78,12 +78,38 @@ impl DiskProperties {
         Ok(file)
     }
 
-    /// Turn off the host's readahead for a drive's backing file. The guest kernel reads
-    /// ahead in its own page cache, so host readahead only reads past what the guest asked
-    /// for, and on btrfs, whose files read ahead up to 4 MiB, each clone's drive reads well
-    /// past what its guest asked for. A file whose filesystem refuses
-    /// the advice is used as it is.
+    /// Whether a file on a filesystem of this type (`statfs.f_type`, linux/magic.h) is read
+    /// by asking a server: FUSE and NFS. A read of such a file is a round trip, and the
+    /// kernel's readahead is what makes one round trip carry many pages.
+    // `f_type` is signed on some libcs and unsigned on others; i128 holds either exactly.
+    fn reads_ask_a_server(fs_type: i128) -> bool {
+        const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
+        const NFS_SUPER_MAGIC: i128 = 0x6969;
+        fs_type == FUSE_SUPER_MAGIC || fs_type == NFS_SUPER_MAGIC
+    }
+
+    /// Turn off the host's readahead for a drive's backing file on a local filesystem. The
+    /// guest kernel reads ahead in its own page cache, so host readahead only reads past what
+    /// the guest asked for, and on btrfs, whose files read ahead up to 4 MiB, each clone's
+    /// drive reads well past what its guest asked for.
+    ///
+    /// A file on FUSE or NFS keeps its readahead. There every read is a request to a server,
+    /// and with readahead off the guest's reads reach it a page or two at a time: a nested
+    /// guest's drive sits on a FUSE mount served over vsock by the level above.
+    ///
+    /// A file whose filesystem will not say its type, or refuses the advice, is used as it
+    /// is.
     fn without_readahead(file: &File) {
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `file` is an open descriptor and `stat` is room for one statfs, which the
+        // call fills when it returns 0.
+        let served = unsafe {
+            libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
+                && Self::reads_ask_a_server(i128::from(stat.assume_init().f_type))
+        };
+        if served {
+            return;
+        }
         // SAFETY: `file` is an open descriptor; posix_fadvise reads nothing through pointers.
         let ret = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
         if ret != 0 {
@@ -1348,6 +1374,18 @@ mod tests {
         assert_eq!(ret, 0);
         let pages = resident.iter().filter(|b| *b & 1 == 1).count();
         assert!(pages <= 2, "{pages} pages resident after one 4 KiB read");
+    }
+
+    /// Only a file that is read by asking a server keeps its readahead: FUSE and NFS, and
+    /// not the local filesystems a drive usually sits on.
+    #[test]
+    fn test_a_drive_on_fuse_or_nfs_keeps_the_hosts_readahead() {
+        assert!(DiskProperties::reads_ask_a_server(0x6573_5546)); // FUSE
+        assert!(DiskProperties::reads_ask_a_server(0x6969)); // NFS
+        for local in [0x9123_683e_i128, 0xef53, 0x5846_5342, 0x0102_1994] {
+            // btrfs, ext4, xfs, tmpfs
+            assert!(!DiskProperties::reads_ask_a_server(local), "{local:#x}");
+        }
     }
 
     #[test]
