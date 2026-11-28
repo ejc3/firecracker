@@ -269,6 +269,10 @@
                 ]
             },
             {
+                "syscall": "fstatfs",
+                "comment": "The type of a drive's backing file's filesystem when it is opened: a file on FUSE or NFS keeps the host's readahead"
+            },
+            {
                 "syscall": "fadvise64",
                 "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
                 "args": [
