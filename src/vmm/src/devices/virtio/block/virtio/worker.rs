@@ -105,6 +105,18 @@ macro_rules! unwrap_async_file_engine_or_return {
     };
 }
 
+/// Measurement only: how many synchronous requests one pass over the queue serves before it
+/// gives the event loop back, from FC_BLOCK_SYNC_BATCH. Unset, a pass serves the whole queue.
+fn sync_batch_limit() -> Option<u32> {
+    static LIMIT: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        std::env::var("FC_BLOCK_SYNC_BATCH")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .filter(|limit| *limit > 0)
+    })
+}
+
 impl BlockWorker {
     /// Process a single event in the Virtio queue.
     ///
@@ -133,6 +145,8 @@ impl BlockWorker {
         let rate_limiter = &self.rate_limiter;
         let queue = &mut self.resources.queue;
         let mut used_any = false;
+        let batch_limit = sync_batch_limit();
+        let mut executed: u32 = 0;
 
         while let Some(head) = queue.pop_or_enable_notification()? {
             self.metrics.remaining_reqs_count.add(queue.len().into());
@@ -188,6 +202,16 @@ impl BlockWorker {
                                 head.index, err
                             )
                         });
+                    executed += 1;
+                    if batch_limit == Some(executed) {
+                        // The queue's event is raised again, so the event loop comes back for
+                        // the rest after the other devices' ready events have been served.
+                        if let Err(err) = self.resources.queue_evt.write(1) {
+                            error!("Failed to raise the block queue event again: {:?}", err);
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
         }
