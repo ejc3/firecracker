@@ -53,18 +53,19 @@ const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
 // version may not, so a caller can read it from `--version` before it uses one:
 // `drive-overrides` says a snapshot load takes `drive_overrides`, `numa-window` that the
 // process takes `--numa-balancing-after-secs`, `write-set` that a File backend load takes
-// `mem_backend.write_set_path`, `tap-fd` that a net device takes `host_dev_fd`, and
+// `mem_backend.write_set_path`, `tap-fd` that a net device takes `host_dev_fd`,
 // `pagemap-dirty` that a Diff snapshot of a VM that maps its memory file privately without
-// dirty tracking takes the written pages from /proc/self/pagemap.
+// dirty tracking takes the written pages from /proc/self/pagemap, and `block-queues` that a
+// drive takes `num_queues`, which puts its queues on worker threads of their own.
 const FIRECRACKER_VERSION: &str = if cfg!(feature = "fuzzing") {
     concat!(
         env!("CARGO_PKG_VERSION"),
-        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.fuzzing"
+        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.fuzzing"
     )
 } else {
     concat!(
         env!("CARGO_PKG_VERSION"),
-        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty"
+        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues"
     )
 };
 const MMDS_CONTENT_ARG: &str = "metadata";
