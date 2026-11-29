@@ -1375,6 +1375,34 @@ mod tests {
         assert!(pages <= 2, "{pages} pages resident after one 4 KiB read");
     }
 
+    /// A drive's backing file is opened by the VMM thread when the drive is attached, and by
+    /// the drive's worker thread when a drive that runs on worker threads is patched. The
+    /// open asks the file's filesystem for its type and may advise the kernel about
+    /// readahead, so both thread categories of the shipped filters allow both calls: a
+    /// category without them ends the process at the patch.
+    #[test]
+    fn test_both_threads_that_open_a_backing_file_may_make_its_calls() {
+        for arch in ["aarch64", "x86_64"] {
+            let path = format!(
+                "{}/../../resources/seccomp/{arch}-unknown-linux-musl.json",
+                env!("CARGO_MANIFEST_DIR")
+            );
+            let filter: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            for category in ["vmm", "blk_worker"] {
+                let calls: Vec<&str> = filter[category]["filter"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|rule| rule["syscall"].as_str().unwrap())
+                    .collect();
+                for call in ["fstatfs", "fadvise64"] {
+                    assert!(calls.contains(&call), "{arch} {category}: no {call}");
+                }
+            }
+        }
+    }
+
     /// Only a file that is read by asking a server keeps its readahead: FUSE and NFS, and
     /// not the local filesystems a drive usually sits on.
     #[test]
