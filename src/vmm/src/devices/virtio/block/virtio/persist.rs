@@ -20,7 +20,7 @@ use crate::devices::virtio::block::virtio::device::{
 use crate::devices::virtio::block::virtio::metrics::{BlockDeviceMetrics, METRICS};
 use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::generated::virtio_blk::{
-    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_TOPOLOGY,
 };
 use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
 use crate::rate_limiter::RateLimiter;
@@ -144,7 +144,8 @@ impl Persist<'_> for VirtioBlock {
             file_engine_type: state.file_engine_type.into(),
             image_format: state.disk_image_format,
             blk_size: Some(state.blk_size),
-            topology: Some(state.topology),
+            topology: (state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_TOPOLOGY) != 0)
+                .then_some(state.topology),
         };
 
         let queues = state
