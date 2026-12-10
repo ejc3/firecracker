@@ -609,7 +609,6 @@ impl VirtioBlock {
         let mut avail_features = (1u64 << VIRTIO_F_VERSION_1)
             | (1u64 << VIRTIO_RING_F_EVENT_IDX)
             | (1u64 << VIRTIO_BLK_F_BLK_SIZE)
-            | (1u64 << VIRTIO_BLK_F_TOPOLOGY)
             | (1u64 << VIRTIO_BLK_F_MQ);
 
         if config.cache_type == CacheType::Writeback {
@@ -629,6 +628,13 @@ impl VirtioBlock {
             ..Default::default()
         };
 
+        // VIRTIO_BLK_F_TOPOLOGY is offered only with a topology someone knows: the one the
+        // drive config gives, or the one a host block device reports. A guest takes the
+        // topology's optimal I/O size as the size to read ahead, so the default's 64 KiB
+        // would cut a Linux guest's readahead on a plain file from twice its largest request
+        // (8 MiB with a 4 MiB maximum) to 128 KiB. Without the feature the guest keeps its own
+        // default, as it did before topology was offered.
+        let mut topology_known = false;
         if config.blk_size.is_none()
             && config.topology.is_none()
             && !matches!(resources[0].disk.file_engine, FileEngine::Vmdk(_))
@@ -640,6 +646,7 @@ impl VirtioBlock {
                 config_space.blk_size = blk_size;
                 config_space.topology = topology;
                 config_space.discard_sector_alignment = blk_size / SECTOR_SIZE;
+                topology_known = true;
             }
         } else {
             if let Some(blk_size) = config.blk_size {
@@ -648,11 +655,15 @@ impl VirtioBlock {
             }
             if let Some(topology) = config.topology {
                 config_space.topology = topology;
+                topology_known = true;
             }
+        }
+        if topology_known {
+            avail_features |= 1u64 << VIRTIO_BLK_F_TOPOLOGY;
         }
 
         config.blk_size = Some(config_space.blk_size);
-        config.topology = Some(config_space.topology);
+        config.topology = topology_known.then_some(config_space.topology);
 
         let metrics = BlockMetricsPerDevice::alloc(config.drive_id.clone());
 
@@ -1535,7 +1546,6 @@ mod tests {
             let features: u64 = (1u64 << VIRTIO_F_VERSION_1)
                 | (1u64 << VIRTIO_RING_F_EVENT_IDX)
                 | (1u64 << VIRTIO_BLK_F_BLK_SIZE)
-                | (1u64 << VIRTIO_BLK_F_TOPOLOGY)
                 | (1u64 << VIRTIO_BLK_F_MQ);
 
             assert_eq!(
@@ -1553,6 +1563,48 @@ mod tests {
             }
             assert_eq!(block.acked_features, features);
         }
+    }
+
+    /// A drive on a plain file has no known topology, so the device does not offer
+    /// VIRTIO_BLK_F_TOPOLOGY: a guest would read the default's 64 KiB optimal I/O size as the
+    /// size to read ahead. A topology the config gives is offered as given.
+    #[test]
+    fn test_topology_is_offered_only_when_known() {
+        let block = default_block(FileEngineType::Sync);
+        assert_eq!(block.avail_features & (1u64 << VIRTIO_BLK_F_TOPOLOGY), 0);
+        assert_eq!(block.config().topology, None);
+
+        let f = TempFile::new().unwrap();
+        f.as_file().set_len(0x1000).unwrap();
+        let topology = VirtioBlkTopology {
+            physical_block_exp: 3,
+            alignment_offset: 0,
+            min_io_size: 8,
+            opt_io_size: 2048,
+        };
+        let config = VirtioBlockConfig {
+            drive_id: "topology_given".to_string(),
+            path_on_host: f.as_path().to_str().unwrap().to_string(),
+            is_root_device: false,
+            partuuid: None,
+            is_read_only: false,
+            discard: false,
+            num_queues: None,
+            cache_type: CacheType::Unsafe,
+            dmb_size_mib: None,
+            rate_limiter: None,
+            file_engine_type: FileEngineType::Sync,
+            image_format: DiskImageFormat::Raw,
+            blk_size: None,
+            topology: Some(topology),
+        };
+        let block = VirtioBlock::new(config).unwrap();
+        assert_eq!(
+            block.avail_features & (1u64 << VIRTIO_BLK_F_TOPOLOGY),
+            1u64 << VIRTIO_BLK_F_TOPOLOGY
+        );
+        assert_eq!(block.config_space.topology, topology);
+        assert_eq!(block.config().topology, Some(topology));
     }
 
     #[test]
