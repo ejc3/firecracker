@@ -25,13 +25,14 @@ use crate::cpu_config::templates::StaticCpuTemplate;
 use crate::cpu_config::x86_64::cpuid::CpuidTrait;
 #[cfg(target_arch = "x86_64")]
 use crate::cpu_config::x86_64::cpuid::common::get_vendor_id_from_host;
+pub use crate::device_manager::PassthroughAttachError;
 use crate::device_manager::persist::{DeviceStates, VirtioDeviceState};
 use crate::device_manager::{DevicePersistError, DevicesState};
 // Re-exported so external crates inspecting a `MicrovmState` snapshot can match on the
 // serialised virtio transport variant.
 pub use crate::device_manager::VirtioDevicesState;
 use crate::devices::virtio::block::persist::BlockState;
-use crate::logger::{info, warn};
+use crate::logger::{info, log_dev_preview_warning, warn};
 use crate::mem_backend::{Handshake, HandshakeError};
 use crate::resources::VmResources;
 use crate::seccomp::BpfThreadMap;
@@ -420,6 +421,10 @@ pub enum RestoreFromSnapshotError {
     GuestMemory(#[from] RestoreFromSnapshotGuestMemoryError),
     /// Failed to build microVM from snapshot: {0}
     Build(#[from] BuildMicrovmFromSnapshotError),
+    /// Device passthrough on restore requires a KVM VM
+    DevicePassthroughRequiresKvm,
+    /// Failed to attach a passthrough device on restore: {0}
+    DevicePassthrough(#[from] PassthroughAttachError),
 }
 /// Sub-Error type for [`restore_from_snapshot`] to contain either [`GuestMemoryFromFileError`] or
 /// [`GuestMemoryFromUffdError`] within [`RestoreFromSnapshotError`].
@@ -542,7 +547,7 @@ pub fn restore_from_snapshot(
         )
         .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
     };
-    builder::build_microvm_from_snapshot(
+    let vmm = builder::build_microvm_from_snapshot(
         instance_info,
         event_manager,
         microvm_state,
@@ -552,7 +557,26 @@ pub fn restore_from_snapshot(
         vm_resources,
         params.clock_realtime,
     )
-    .map_err(RestoreFromSnapshotError::Build)
+    .map_err(RestoreFromSnapshotError::Build)?;
+    // A snapshot cannot hold a passthrough device, whose state is on the device. The devices
+    // the load names join here instead, while the VM is paused and before the caller installs
+    // the VMM thread's seccomp filter: VFIO setup (group and container descriptors,
+    // KVM_CREATE_DEVICE, pinning guest memory for DMA, BAR mappings) runs unfiltered.
+    if !params.device_passthrough.is_empty() {
+        log_dev_preview_warning("device passthrough on snapshot restore", None);
+        let mut locked = vmm.lock().expect("Poisoned lock");
+        let kvm_vm = locked
+            .vm
+            .as_kvm()
+            .ok_or(RestoreFromSnapshotError::DevicePassthroughRequiresKvm)?
+            .clone();
+        for config in &params.device_passthrough {
+            locked
+                .device_manager
+                .attach_passthrough_device(&kvm_vm, config.clone())?;
+        }
+    }
+    Ok(vmm)
 }
 
 /// Points the saved state of each device named in `params` at its new host resource, so that the
@@ -1273,6 +1297,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            device_passthrough: vec![],
         }
     }
 
