@@ -87,6 +87,18 @@ impl DiskProperties {
         fs_type == FUSE_SUPER_MAGIC || fs_type == NFS_SUPER_MAGIC
     }
 
+    /// Whether `file` is on FUSE or NFS. A file whose filesystem will not say its type counts
+    /// as local.
+    fn file_reads_ask_a_server(file: &File) -> bool {
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        // SAFETY: `file` is an open descriptor and `stat` is room for one statfs, which the
+        // call fills when it returns 0.
+        unsafe {
+            libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
+                && Self::reads_ask_a_server(stat.assume_init().f_type as i64)
+        }
+    }
+
     /// Turn off the host's readahead for a drive's backing file on a local filesystem. The
     /// guest kernel reads ahead in its own page cache, so host readahead only reads past what
     /// the guest asked for, and on btrfs, whose files read ahead up to 4 MiB, each clone's
@@ -99,14 +111,7 @@ impl DiskProperties {
     /// A file whose filesystem will not say its type, or refuses the advice, is used as it
     /// is.
     fn without_readahead(file: &File) {
-        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
-        // SAFETY: `file` is an open descriptor and `stat` is room for one statfs, which the
-        // call fills when it returns 0.
-        let served = unsafe {
-            libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
-                && Self::reads_ask_a_server(stat.assume_init().f_type as i64)
-        };
-        if served {
+        if Self::file_reads_ask_a_server(file) {
             return;
         }
         // SAFETY: `file` is an open descriptor; posix_fadvise reads nothing through pointers.
@@ -628,12 +633,15 @@ impl VirtioBlock {
             ..Default::default()
         };
 
-        // VIRTIO_BLK_F_TOPOLOGY is offered only with a topology someone knows: the one the
-        // drive config gives, or the one a host block device reports. A guest takes the
-        // topology's optimal I/O size as the size to read ahead, so the default's 64 KiB
-        // would cut a Linux guest's readahead on a plain file from twice its largest request
-        // (8 MiB with a 4 MiB maximum) to 128 KiB. Without the feature the guest keeps its own
-        // default, as it did before topology was offered.
+        // VIRTIO_BLK_F_TOPOLOGY is offered with the topology the drive config gives, the one
+        // a host block device reports, or, for a plain file on a local filesystem, the
+        // default (an optimal I/O size of 64 KiB). A Linux guest reads ahead twice the
+        // optimal I/O size, so 128 KiB on a local file. A plain file on FUSE or NFS is offered
+        // no topology, and the guest keeps its own default, twice its largest request (8 MiB
+        // with a 4 MiB maximum): there each read is a request to a server, as on a nested
+        // guest's drive. On a local file the larger readahead reads past what the guest
+        // needs: each fault on a mapped file reads up to the readahead window around it, and
+        // the extra pages crowd a small guest's page cache.
         let mut topology_known = false;
         if config.blk_size.is_none()
             && config.topology.is_none()
@@ -647,6 +655,9 @@ impl VirtioBlock {
                 config_space.topology = topology;
                 config_space.discard_sector_alignment = blk_size / SECTOR_SIZE;
                 topology_known = true;
+            } else {
+                topology_known =
+                    !DiskProperties::file_reads_ask_a_server(resources[0].disk.file_engine.file());
             }
         } else {
             if let Some(blk_size) = config.blk_size {
@@ -1552,6 +1563,7 @@ mod tests {
             let features: u64 = (1u64 << VIRTIO_F_VERSION_1)
                 | (1u64 << VIRTIO_RING_F_EVENT_IDX)
                 | (1u64 << VIRTIO_BLK_F_BLK_SIZE)
+                | (1u64 << VIRTIO_BLK_F_TOPOLOGY)
                 | (1u64 << VIRTIO_BLK_F_MQ);
 
             assert_eq!(
@@ -1571,14 +1583,26 @@ mod tests {
         }
     }
 
-    /// A drive on a plain file has no known topology, so the device does not offer
-    /// VIRTIO_BLK_F_TOPOLOGY: a guest would read the default's 64 KiB optimal I/O size as the
-    /// size to read ahead. A topology the config gives is offered as given.
+    /// A drive on a plain file on a local filesystem is offered the default topology, whose
+    /// 64 KiB optimal I/O size a Linux guest reads ahead twice of. A file on FUSE or NFS is
+    /// offered none, so the guest reads ahead twice its largest request. A topology the
+    /// config gives is offered as given.
     #[test]
     fn test_topology_is_offered_only_when_known() {
         let block = default_block(FileEngineType::Sync);
-        assert_eq!(block.avail_features & (1u64 << VIRTIO_BLK_F_TOPOLOGY), 0);
-        assert_eq!(block.config().topology, None);
+        assert!(!DiskProperties::file_reads_ask_a_server(
+            block.disk().file_engine.file()
+        ));
+        assert_eq!(
+            block.avail_features & (1u64 << VIRTIO_BLK_F_TOPOLOGY),
+            1u64 << VIRTIO_BLK_F_TOPOLOGY
+        );
+        assert_eq!(block.config_space.topology, ConfigSpace::default().topology);
+        assert_eq!(block.config_space.topology.opt_io_size, 128);
+        assert_eq!(block.config().topology, Some(ConfigSpace::default().topology));
+
+        assert!(DiskProperties::reads_ask_a_server(0x6573_5546)); // FUSE: no topology
+        assert!(DiskProperties::reads_ask_a_server(0x6969)); // NFS: no topology
 
         let f = TempFile::new().unwrap();
         f.as_file().set_len(0x1000).unwrap();
