@@ -2400,7 +2400,9 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         range_len: usize,
     ) -> Result<(), GuestMemoryError> {
         self.try_for_each_region_in_range(addr, range_len, |region, start, len| {
-            region.discard_range(start, len, PartialPages::ZeroWithoutAllocating)
+            // Red check for fcvm's hugepage balloon test: zero every partial huge page, as
+            // upstream does, whatever that allocates.
+            region.discard_range(start, len, PartialPages::Zero)
         })
     }
 
