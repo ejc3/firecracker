@@ -20,10 +20,11 @@ use vmm::arch::x86_64::generated::msr_index::{MSR_CSTAR, MSR_LSTAR, MSR_STAR};
 use vmm::builder::build_and_boot_microvm;
 use vmm::devices::virtio::block::CacheType;
 use vmm::persist::{
-    GuestMemoryFromFileError, MicrovmState, MicrovmStateError, RestoreFromSnapshotError,
-    RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo, snapshot_state_sanity_check,
+    GuestMemoryFromFileError, MicrovmState, MicrovmStateError, PassthroughAttachError,
+    RestoreFromSnapshotError, RestoreFromSnapshotGuestMemoryError, VirtioDevicesState, VmInfo,
+    snapshot_state_sanity_check,
 };
-use vmm::resources::VmResources;
+use vmm::resources::{ResourcesError, VmResources};
 use vmm::rpc_interface::{
     LoadSnapshotError, PrebootApiController, RuntimeApiController, VmmAction, VmmActionError,
 };
@@ -388,6 +389,7 @@ fn verify_load_snapshot(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages,
+            device_passthrough: vec![],
         }))
         .unwrap();
 
@@ -503,6 +505,7 @@ fn test_the_guest_counter_stands_still_from_the_pause_to_the_resume_of_a_clone()
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::default(),
+            device_passthrough: vec![],
         }))
         .unwrap();
     let clone = preboot_api_controller.built_vmm.take().unwrap();
@@ -669,6 +672,7 @@ fn load_paused_microvm(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            device_passthrough: vec![],
         }))
         .unwrap();
     preboot_controller.built_vmm.take().unwrap()
@@ -747,6 +751,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
+            device_passthrough: vec![],
         }))
         .unwrap_err();
 
@@ -758,6 +763,71 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             ))
         ))
     ));
+}
+
+fn load_with_passthrough(pci_enabled: bool) -> VmmActionError {
+    let (snapshot_file, memory_file) = verify_create_snapshot(false, pci_enabled, false);
+    let mut event_manager = EventManager::new().unwrap();
+    let empty_seccomp_filters = get_empty_filters();
+    let mut vm_resources = VmResources::default();
+    let mut preboot_api_controller = PrebootApiController::new(
+        &empty_seccomp_filters,
+        InstanceInfo::default(),
+        &mut vm_resources,
+        &mut event_manager,
+    );
+    // No host device exists at this address, so a load that reaches VFIO setup fails there.
+    let passthrough = serde_json::from_str(r#"{"id": "gpu0", "sbdf": "0000:ff:1f.7"}"#).unwrap();
+    preboot_api_controller
+        .handle_preboot_request(VmmAction::LoadSnapshot(LoadSnapshotParams {
+            snapshot_path: snapshot_file.as_path().to_path_buf(),
+            mem_backend: MemBackendConfig {
+                backend_path: memory_file.as_path().to_path_buf(),
+                backend_type: MemBackendType::File,
+                write_set_path: None,
+            },
+            track_dirty_pages: false,
+            resume_vm: false,
+            network_overrides: vec![],
+            vsock_override: None,
+            drive_overrides: vec![],
+            pmem_overrides: vec![],
+            clock_realtime: false,
+            huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            device_passthrough: vec![passthrough],
+        }))
+        .unwrap_err()
+}
+
+#[test]
+fn test_load_snapshot_with_passthrough_requires_pci() {
+    let error = load_with_passthrough(false);
+    assert!(
+        matches!(
+            error,
+            VmmActionError::LoadSnapshot(LoadSnapshotError::RestoreFromSnapshot(
+                RestoreFromSnapshotError::DevicePassthrough(PassthroughAttachError::Incompatible(
+                    ResourcesError::DevicePassthroughWithoutPci
+                ))
+            ))
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn test_load_snapshot_attaches_passthrough_devices() {
+    // A PCI snapshot taken without the device: the load goes on to VFIO setup for it.
+    let error = load_with_passthrough(true);
+    assert!(
+        matches!(
+            error,
+            VmmActionError::LoadSnapshot(LoadSnapshotError::RestoreFromSnapshot(
+                RestoreFromSnapshotError::DevicePassthrough(PassthroughAttachError::Attach(_))
+            ))
+        ),
+        "{error:?}"
+    );
 }
 
 #[test]
@@ -823,6 +893,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         pmem_overrides: vec![],
         clock_realtime: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        device_passthrough: vec![],
     });
     let err = preboot_api_controller.handle_preboot_request(req);
     assert!(
