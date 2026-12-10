@@ -129,6 +129,15 @@ pub enum FindDeviceError {
     DeviceNotFound,
 }
 
+/// Errors attaching a passthrough device to a VM that was built without it.
+#[derive(Debug, thiserror::Error, displaydoc::Display)]
+pub enum PassthroughAttachError {
+    /// Passthrough device is incompatible with this VM: {0}
+    Incompatible(ResourcesError),
+    /// Attaching the passthrough device failed: {0}
+    Attach(#[from] PciManagerError),
+}
+
 #[derive(Debug, Default)]
 /// A manager of all peripheral devices of Firecracker
 pub struct DeviceManager {
@@ -360,6 +369,41 @@ impl DeviceManager {
                 Ok(())
             }
         }
+    }
+
+    /// Attaches a host PCI device by VFIO passthrough to the primary PCI bus of a VM that was
+    /// built without it, such as one just restored from a snapshot. The rules a boot applies
+    /// (`VmResources::compatible_with_passthrough_device`) are applied to the devices the VM
+    /// has: the PCI transport is required, and a balloon, memory-hotplug or pmem device is
+    /// refused, because all of guest memory is pinned for the device's DMA. The guest is not
+    /// notified; it finds the device when it rescans its PCI bus.
+    pub fn attach_passthrough_device(
+        &mut self,
+        vm: &Arc<KvmVm>,
+        config: DevicePassthroughConfig,
+    ) -> Result<(), PassthroughAttachError> {
+        let pci_devices = match &mut self.virtio_devices {
+            VirtioDevices::Pci(pci_devices) => pci_devices,
+            VirtioDevices::Mmio(_) => {
+                return Err(PassthroughAttachError::Incompatible(
+                    ResourcesError::DevicePassthroughWithoutPci,
+                ));
+            }
+            VirtioDevices::Enclave(_) => {
+                return Err(PassthroughAttachError::Incompatible(
+                    ResourcesError::DevicePassthroughWithEnclave,
+                ));
+            }
+        };
+        if let Some(err) = pci_devices
+            .virtio_devices
+            .keys()
+            .find_map(|(dev_type, _)| device_passthrough_incompatibility_error(*dev_type))
+        {
+            return Err(PassthroughAttachError::Incompatible(err));
+        }
+        pci_devices.attach_vfio_device(vm, config, PciPlacement::PrimaryBus)?;
+        Ok(())
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -1096,7 +1140,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::builder::tests::{
         CustomBlockConfig, default_kernel_cmdline, default_vmm, default_vmm_with_hotplug_ports,
-        default_vmm_with_pci, insert_block_devices,
+        default_vmm_with_pci, insert_balloon_device, insert_block_devices,
     };
     use crate::devices::acpi::vmclock::VmClock;
     use crate::devices::acpi::vmgenid::VmGenId;
@@ -1104,6 +1148,7 @@ pub(crate) mod tests {
     use crate::pci::PciSBDF;
     use crate::rpc_interface::VmmActionError;
     use crate::vmm_config::HotplugDeviceConfig;
+    use crate::vmm_config::balloon::BalloonDeviceConfig;
     use crate::vmm_config::drive::{BlockDeviceConfig, DriveError};
     use crate::vmm_config::machine_config::MachineConfigError;
     use crate::vmm_config::net::{NetworkInterfaceConfig, NetworkInterfaceError};
@@ -1415,6 +1460,72 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert!(dirty_at(used_ring));
+    }
+
+    fn passthrough_config(id: &str, sbdf: &str) -> DevicePassthroughConfig {
+        serde_json::from_str(&format!(r#"{{"id": "{id}", "sbdf": "{sbdf}"}}"#)).unwrap()
+    }
+
+    #[test]
+    fn test_passthrough_attach_requires_pci() {
+        let mut vmm = default_vmm();
+        let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+        let err = vmm
+            .device_manager
+            .attach_passthrough_device(&kvm_vm, passthrough_config("gpu0", "0000:01:00.0"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PassthroughAttachError::Incompatible(ResourcesError::DevicePassthroughWithoutPci)
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_passthrough_attach_refuses_a_balloon() {
+        let mut vmm = default_vmm_with_pci();
+        let mut event_manager = EventManager::new().unwrap();
+        let mut cmdline = default_kernel_cmdline();
+        insert_balloon_device(
+            &mut vmm,
+            &mut cmdline,
+            &mut event_manager,
+            BalloonDeviceConfig {
+                amount_mib: 0,
+                deflate_on_oom: false,
+                stats_polling_interval_s: 0,
+                free_page_hinting: false,
+                free_page_reporting: false,
+            },
+        );
+        let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+        let err = vmm
+            .device_manager
+            .attach_passthrough_device(&kvm_vm, passthrough_config("gpu0", "0000:01:00.0"))
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PassthroughAttachError::Incompatible(ResourcesError::DevicePassthroughWithBalloon)
+            ),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn test_passthrough_attach_reports_a_device_it_cannot_open() {
+        // No such host device: VFIO setup fails, and the attach reports it as an error
+        // instead of panicking, so a restore can fail cleanly.
+        let mut vmm = default_vmm_with_pci();
+        let kvm_vm = vmm.vm.as_kvm().unwrap().clone();
+        let err = vmm
+            .device_manager
+            .attach_passthrough_device(&kvm_vm, passthrough_config("gpu0", "0000:ff:1f.7"))
+            .unwrap_err();
+        assert!(matches!(err, PassthroughAttachError::Attach(_)), "{err}");
+        assert!(pci_devices(&vmm.device_manager).vfio_devices.is_empty());
     }
 
     #[test]
