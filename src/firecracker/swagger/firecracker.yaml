@@ -425,8 +425,11 @@ paths:
         Before boot, creates new passthrough device with ID specified by id
         parameter. If a device with the specified ID already exists, it updates
         device state based on new input. After boot, hot-plugs a new
-        passthrough device behind a free PCIe root port. Updates of existing
-        devices are not supported after boot.
+        passthrough device behind a free PCIe root port. A microVM configured
+        without PCIe root ports gets the device on the primary PCI bus instead,
+        as a snapshot load's device_passthrough attaches one; the guest is not
+        notified and must rescan its PCI bus. Updates of existing devices are
+        not supported after boot.
       operationId: putGuestDevicePassthroughByID
       parameters:
         - name: id
@@ -455,12 +458,17 @@ paths:
       summary: Hot-unplugs a passthrough device. Post-boot only.
       description:
         Removes the passthrough device with the ID specified by the id path
-        parameter. The device must have been placed behind a PCIe root port.
-        When the optional force flag is not set, the detach is graceful; the
+        parameter. The device must have been placed behind a PCIe root port,
+        except as described below. When the optional force flag is not set, the detach is graceful; the
         guest is notified and Firecracker waits for a guest acknowledgement
         before actually removing the device. When force is set, then the device
         is removed immediately. In either case the DELETE request is
-        non-blocking.
+        non-blocking. In a microVM configured without PCIe root ports, a device
+        on the primary PCI bus is removed immediately whatever the force flag
+        says, and the guest is not notified: it must have removed the device
+        itself. Firecracker keeps that device's VFIO device open, so guest
+        memory stays mapped for its IOMMU and a later attach of the same host
+        device does not map and pin guest memory again.
       operationId: deleteGuestDevicePassthroughByID
       parameters:
         - name: id
