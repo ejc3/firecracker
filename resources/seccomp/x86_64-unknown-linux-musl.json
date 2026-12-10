@@ -874,6 +874,19 @@
             },
             {
                 "syscall": "ioctl",
+                "comment": "Updates the GSI routing table from the VMM thread around a passthrough device attached or detached on a running VM, as the fcvm passthrough branch allowed",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1074310762,
+                        "comment": "KVM_SET_GSI_ROUTING"
+                    }
+                ]
+            },
+            {
+                "syscall": "ioctl",
                 "comment": "Needed for VFIO device hotplug and teardown",
                 "args": [
                     {

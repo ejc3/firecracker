@@ -906,10 +906,18 @@ impl Vmm {
             .vm
             .as_kvm()
             .ok_or_else(|| VmmActionError::NotSupported("Operation requires KVM".to_string()))?;
-        self.device_manager
+        let notified = self
+            .device_manager
             .hotplug_passthrough_device(kvm_vm, config)?;
 
-        self.can_create_diff_snapshots = false;
+        // A device in a root port is hot-plugged under the guest's management. A device on the
+        // primary bus is the one a snapshot load attaches (fcvm attaches it at load or after a
+        // snapshot it was detached for, and takes Diff snapshots of that VM), so it leaves Diff
+        // snapshots allowed, as a load-time attach does. Neither path records the device's DMA
+        // writes in KVM's dirty log.
+        if notified {
+            self.can_create_diff_snapshots = false;
+        }
         Ok(())
     }
 

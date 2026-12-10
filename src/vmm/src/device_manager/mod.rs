@@ -163,6 +163,15 @@ fn device_passthrough_incompatibility_error(dev_type: VirtioDeviceType) -> Optio
     }
 }
 
+/// The first device of `pci_devices` that a passthrough device cannot join, because all of
+/// guest memory is pinned for the passthrough device's DMA.
+fn passthrough_incompatibility(pci_devices: &PciDevices) -> Option<ResourcesError> {
+    pci_devices
+        .virtio_devices
+        .keys()
+        .find_map(|(dev_type, _)| device_passthrough_incompatibility_error(*dev_type))
+}
+
 impl DeviceManager {
     /// Sets up the serial device.
     fn setup_serial_device(
@@ -395,11 +404,7 @@ impl DeviceManager {
                 ));
             }
         };
-        if let Some(err) = pci_devices
-            .virtio_devices
-            .keys()
-            .find_map(|(dev_type, _)| device_passthrough_incompatibility_error(*dev_type))
-        {
+        if let Some(err) = passthrough_incompatibility(pci_devices) {
             return Err(PassthroughAttachError::Incompatible(err));
         }
         pci_devices.attach_vfio_device(vm, config, PciPlacement::PrimaryBus)?;
@@ -576,7 +581,7 @@ impl DeviceManager {
         let dev_type = config.device_type();
         if let Some(err) = device_passthrough_incompatibility_error(dev_type)
             && let Some(pci_devices) = self.pci_devices()
-            && !pci_devices.vfio_devices.is_empty()
+            && pci_devices.has_vfio_dma_mappings()
         {
             return Err(VmmActionError::IncompatibleDeviceConfiguration(err));
         }
@@ -673,27 +678,30 @@ impl DeviceManager {
         }
     }
 
-    /// Attaches a passthrough device after VM start
+    /// Attaches a passthrough device after VM start. A VM with PCIe root ports gets it in a free
+    /// root port, which notifies the guest. A VM without root ports gets it on the primary bus,
+    /// as a snapshot load attaches one: nothing notifies the guest, which must rescan its PCI
+    /// bus. Returns whether the guest was notified.
     pub fn hotplug_passthrough_device(
         &mut self,
         vm: &Arc<KvmVm>,
         config: DevicePassthroughConfig,
-    ) -> Result<(), VmmActionError> {
+    ) -> Result<bool, VmmActionError> {
         let VirtioDevices::Pci(pci_devices) = &mut self.virtio_devices else {
             return Err(VmmActionError::PciNotEnabled);
         };
 
-        if let Some(err) = pci_devices
-            .virtio_devices
-            .keys()
-            .find_map(|(dev_type, _)| device_passthrough_incompatibility_error(*dev_type))
-        {
+        if let Some(err) = passthrough_incompatibility(pci_devices) {
             return Err(VmmActionError::IncompatibleDeviceConfiguration(err));
         }
 
+        if !pci_devices.has_hotplug_ports() {
+            pci_devices.attach_vfio_device(vm, config, PciPlacement::PrimaryBus)?;
+            return Ok(false);
+        }
         pci_devices.hotplug_vfio_device(vm, config)?;
 
-        Ok(())
+        Ok(true)
     }
 
     fn hotplug_make_block(
@@ -810,7 +818,18 @@ impl DeviceManager {
             return Err(VmmActionError::PciNotEnabled);
         };
 
-        if force {
+        // A VM without PCIe root ports has its passthrough devices on the primary bus, with no
+        // root port to ask the guest through. Such a device is detached at once whatever
+        // `force` says, and kept open: the guest must have removed it. With root ports, a
+        // primary-bus device was cold-plugged and is not removable.
+        let on_primary_bus_without_ports = !pci_devices.has_hotplug_ports()
+            && pci_devices.vfio_devices.iter().any(|device| {
+                let device = device.lock().expect("Poisoned lock");
+                device.config.id == id && device.sbdf.bus() == 0
+            });
+        if on_primary_bus_without_ports {
+            pci_devices.detach_primary_bus_vfio_device(vm, &id)?;
+        } else if force {
             pci_devices.detach_vfio_device_by_string_id(vm, id)?;
         } else {
             pci_devices.request_unplug_vfio(id)?;
@@ -844,7 +863,7 @@ impl DeviceManager {
 
         for bus in (0..MAX_PCI_BUSES).filter(|&bus| acked & (1 << bus) != 0) {
             if let Some(idx) = pci_devices.find_removable_vfio_device_by_bus(bus) {
-                pci_devices.detach_vfio_device_by_idx(vm, idx);
+                pci_devices.detach_vfio_device_by_idx(vm, idx, false);
                 continue;
             }
 
@@ -1558,17 +1577,25 @@ pub(crate) mod tests {
             Err(VmmActionError::PciNotEnabled)
         ));
 
+        // Without root ports the attach goes to the primary bus, as a snapshot load attaches
+        // one, and fails only at VFIO setup: no such host device exists.
         let mut vmm = default_vmm_with_pci();
-        assert!(matches!(
-            vmm.hotplug_passthrough_device(cfg.clone()),
-            Err(VmmActionError::PciManager(PciManagerError::NoFreeRootPort))
-        ));
-        assert!(matches!(
-            vmm.hot_unplug_passthrough_device("dev0".to_string(), true),
-            Err(VmmActionError::PciManager(PciManagerError::DeviceNotFound(
-                ..
-            )))
-        ));
+        let err = vmm.hotplug_passthrough_device(cfg.clone()).unwrap_err();
+        assert!(
+            matches!(err, VmmActionError::PciManager(PciManagerError::Vfio(_))),
+            "{err}"
+        );
+        assert!(pci_devices(&vmm.device_manager).vfio_devices.is_empty());
+        assert!(!pci_devices(&vmm.device_manager).has_vfio_dma_mappings());
+        assert!(vmm.can_create_diff_snapshots);
+        for force in [false, true] {
+            assert!(matches!(
+                vmm.hot_unplug_passthrough_device("dev0".to_string(), force),
+                Err(VmmActionError::PciManager(PciManagerError::DeviceNotFound(
+                    ..
+                )))
+            ));
+        }
 
         let mut vmm = default_vmm_with_hotplug_ports(2);
         let mut evt_manager = EventManager::new().unwrap();
