@@ -39,8 +39,8 @@ use crate::resources::VmResources;
 use crate::seccomp::BpfProgram;
 use crate::snapshot::Persist;
 use crate::vfio::{
-    VfioContainer, VfioDevice, VfioError, vfio_create_kvm_vfio_device_and_vfio_container,
-    vfio_dma_map_guest_memory,
+    KeptVfioDevice, VfioContainer, VfioDevice, VfioError,
+    vfio_create_kvm_vfio_device_and_vfio_container, vfio_dma_map_guest_memory,
 };
 use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::machine_config::MAX_PCIE_HOTPLUG_PORTS;
@@ -67,6 +67,10 @@ pub struct PciDevices {
 
     // All VFIO PCI devices
     pub vfio_devices: Vec<Arc<Mutex<VfioDevice>>>,
+    /// Passthrough devices detached from the guest and kept open, so that their groups, and the
+    /// container's DMA mappings of guest memory, stay in place for a later attach of the same
+    /// host device (see [`KeptVfioDevice`]).
+    kept_vfio_devices: Vec<KeptVfioDevice>,
     // Rust drops items in declaration order, so make sure the `container` is dropped after all vfio
     // devices
     vfio_container: Option<Arc<VfioContainer>>,
@@ -78,6 +82,7 @@ impl std::fmt::Debug for PciDevices {
             .field("pci_segment", &self.pci_segment)
             .field("virtio_devices", &self.virtio_devices)
             .field("vfio_devices", &self.vfio_devices)
+            .field("kept_vfio_devices", &self.kept_vfio_devices)
             .finish()
     }
 }
@@ -134,6 +139,7 @@ impl PciDevices {
             pci_segment,
             virtio_devices: HashMap::new(),
             vfio_devices: Vec::new(),
+            kept_vfio_devices: Vec::new(),
             vfio_container: None,
         })
     }
@@ -389,8 +395,19 @@ impl PciDevices {
         }
         let container = self.vfio_container.as_ref().unwrap();
 
-        let device = VfioDevice::new(container, vm, config, pci_device_bdf)?;
-        if self.vfio_devices.is_empty() {
+        // The container maps guest memory while any group is in it: the group of an attached
+        // device or of one kept open after a detach. A kept device of the same host address is
+        // reused open, so its group never leaves. A failed attach drops the kept device it was
+        // given, which can take the container's last group, and with it the mappings; the next
+        // attach then finds no group and maps again.
+        let mapped = self.has_vfio_dma_mappings();
+        let kept = self
+            .kept_vfio_devices
+            .iter()
+            .position(|kept| kept.host_sbdf == config.sbdf)
+            .map(|index| self.kept_vfio_devices.swap_remove(index));
+        let device = VfioDevice::new(container, vm, config, pci_device_bdf, kept)?;
+        if !mapped {
             vfio_dma_map_guest_memory(container, vm.guest_memory())?;
         }
 
@@ -459,6 +476,18 @@ impl PciDevices {
         Ok(())
     }
 
+    /// Whether the VFIO container holds DMA mappings of guest memory: they stay while any
+    /// passthrough device is attached or kept open after a detach, and pin guest memory.
+    pub fn has_vfio_dma_mappings(&self) -> bool {
+        !self.vfio_devices.is_empty() || !self.kept_vfio_devices.is_empty()
+    }
+
+    /// Whether the segment has PCIe root ports, through which devices are hot-plugged with a
+    /// notification to the guest.
+    pub fn has_hotplug_ports(&self) -> bool {
+        !self.pci_segment.root_ports.is_empty()
+    }
+
     /// Delete VFIO device and notify guest about it. Search for a device by id.
     pub fn detach_vfio_device_by_string_id(
         &mut self,
@@ -466,23 +495,47 @@ impl PciDevices {
         id: String,
     ) -> Result<(), PciManagerError> {
         let (idx, _) = self.find_removable_vfio_device_by_string_id(id)?;
-        self.detach_vfio_device_by_idx(vm, idx);
+        self.detach_vfio_device_by_idx(vm, idx, false);
         Ok(())
     }
 
-    /// Delete VFIO device at specified index
+    /// Detach a VFIO device from the primary bus, where nothing notifies the guest: the guest
+    /// must have removed the device itself. The device stays open (see [`KeptVfioDevice`]), so
+    /// guest memory stays mapped for a later attach of the same host device.
+    pub fn detach_primary_bus_vfio_device(
+        &mut self,
+        vm: &KvmVm,
+        id: &str,
+    ) -> Result<(), PciManagerError> {
+        let idx = self
+            .vfio_devices
+            .iter()
+            .position(|device| device.lock().expect("Poisoned lock").config.id == id)
+            .ok_or_else(|| PciManagerError::DeviceNotFound(id.to_string()))?;
+        if self.vfio_devices[idx]
+            .lock()
+            .expect("Poisoned lock")
+            .sbdf
+            .bus()
+            != 0
+        {
+            return Err(PciManagerError::DeviceNotRemovable(id.to_string()));
+        }
+        self.detach_vfio_device_by_idx(vm, idx, true);
+        Ok(())
+    }
+
+    /// Delete VFIO device at specified index. With `keep_open`, its VFIO device stays open and
+    /// its group in the container (see [`KeptVfioDevice`]).
     ///
     /// Panics if `idx` is out of bounds
-    pub fn detach_vfio_device_by_idx(&mut self, vm: &KvmVm, idx: usize) {
+    pub fn detach_vfio_device_by_idx(&mut self, vm: &KvmVm, idx: usize, keep_open: bool) {
         let device = self.vfio_devices.remove(idx);
         let sbdf = device.lock().expect("Poisoned lock").sbdf;
 
-        self.pci_segment
-            .root_port_for_bus(sbdf.bus())
-            .unwrap()
-            .lock()
-            .expect("Poisoned lock")
-            .eject();
+        if let Some(port) = self.pci_segment.root_port_for_bus(sbdf.bus()) {
+            port.lock().expect("Poisoned lock").eject();
+        }
 
         // Remove the device from the PCI bus first, so the guest cannot relocate its BARs anymore
         self.pci_segment
@@ -505,6 +558,11 @@ impl PciDevices {
                 "Completing hot-unplug of passthrough device {}({})",
                 locked_device.config.id, locked_device.config.sbdf
             );
+        }
+
+        if keep_open {
+            let kept = device.lock().expect("Poisoned lock").keep_open();
+            self.kept_vfio_devices.push(kept);
         }
 
         // Ensure no other references to the device remain, so it is freed when this function
