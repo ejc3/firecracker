@@ -1935,6 +1935,34 @@ pub fn uffd_minor_backing(
     )
 }
 
+/// Maps a file that already holds the guest memory of a snapshot, laid out like its memory
+/// file: every region `MAP_SHARED`, one after the other from offset 0, so guest writes go to the
+/// file. A file shorter than guest memory is refused.
+///
+/// A mapping of shmem is `MAP_NORESERVE`, like every other guest memory mapping. A mapping of
+/// hugetlbfs is not, so the kernel reserves a huge page for each page of the range the file has
+/// not allocated yet: a pool too small for that fails this call with `ENOMEM`, where an
+/// unreserved mapping would deliver `SIGBUS` to a running guest.
+pub fn prefilled_backing(
+    file: File,
+    regions: &[(GuestAddress, usize)],
+    track_dirty_pages: bool,
+    huge_pages: HugePageConfig,
+) -> Result<Vec<GuestRegionMmap>, MemoryError> {
+    let reservation = if huge_pages.is_hugetlbfs() {
+        0
+    } else {
+        libc::MAP_NORESERVE
+    };
+    map_file_ranges(
+        regions,
+        libc::MAP_SHARED | reservation | huge_pages.mmap_flags(),
+        FileOffset::new(file, 0),
+        track_dirty_pages,
+        huge_pages.madvise_flags(),
+    )
+}
+
 /// The bytes of guest memory in `regions` that the file byte ranges `ranges` map, each range
 /// clamped to the regions.
 pub fn file_ranges_len(regions: &[GuestRegionMmap], ranges: &[(u64, u64)]) -> u64 {
