@@ -1899,6 +1899,7 @@ definitions:
           - Uffd
           - SharedMemfd
           - UffdMinor
+          - Prefilled
       backend_path:
         type: string
         description: Based on 'backend_type' it is either
@@ -1912,6 +1913,11 @@ definitions:
           4) For UffdMinor, path to the UDS where the handler first supplies
           the private backing-file descriptor, then receives the UFFD control
           payload
+          5) For Prefilled, path to the UDS where the caller sends, with the
+          greeting FCVM_PREFILLED_MEMORY, the descriptor of a file that already
+          holds guest memory (hugetlbfs with the page size huge_pages selects, or
+          shmem). Firecracker maps it shared, so guest writes go to the file, and
+          registers no userfaultfd
       write_set_path:
         type: string
         description: File backend only. A file of `<offset> <length>` lines, in bytes
