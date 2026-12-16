@@ -478,6 +478,21 @@ impl Request {
         discard_supported: bool,
     ) -> ProcessingResult {
         let pending = self.to_pending_request(desc_idx);
+        let start = match self.r#type {
+            RequestType::In | RequestType::Out => Some(self.offset()),
+            // A parsed discard holds its start in bytes.
+            RequestType::Discard => Some(self.sector),
+            _ => None,
+        };
+        if let (Some(arrival), Some(start)) = (&disk.arrival, start)
+            && let Err(err) = arrival.wait(start, u64::from(self.data_len))
+        {
+            return ProcessingResult::Executed(pending.finish(
+                mem,
+                Err(IoErr::FileEngine(block_io::BlockIoError::Arrival(err))),
+                block_metrics,
+            ));
+        }
         let res = match self.r#type {
             RequestType::In => {
                 let _metric = block_metrics.read_agg.record_latency_metrics();

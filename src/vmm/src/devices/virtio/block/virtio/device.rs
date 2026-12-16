@@ -21,6 +21,7 @@ use vm_memory::ByteValued;
 use vmm_sys_util::eventfd::EventFd;
 
 pub use super::io::DiskImageFormat;
+use super::io::arrival::Arrival;
 use super::io::{self as block_io, FileEngine};
 use super::worker::{BlockWorker, FlushMode, WorkerHandle};
 use super::{
@@ -62,6 +63,8 @@ pub enum FileEngineType {
 #[derive(Debug)]
 pub struct DiskProperties {
     pub file_engine: FileEngine,
+    /// Set while another process may still be filling the file.
+    pub arrival: Option<Arrival>,
     pub nsectors: u64,
     pub image_id: [u8; VIRTIO_BLK_ID_BYTES as usize],
 }
@@ -89,6 +92,11 @@ impl DiskProperties {
         if ret != 0 {
             warn!("posix_fadvise(POSIX_FADV_RANDOM) on a drive's backing file failed: {ret}");
         }
+    }
+
+    fn arrival_of(disk_image_path: &str) -> Result<Option<Arrival>, VirtioBlockError> {
+        Arrival::beside(disk_image_path)
+            .map_err(|err| VirtioBlockError::BackingFile(err, disk_image_path.to_string()))
     }
 
     // Helper function that gets the size of the file
@@ -172,6 +180,7 @@ impl DiskProperties {
 
         Ok(Self {
             file_engine,
+            arrival: Self::arrival_of(disk_image_path)?,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
         })
@@ -209,6 +218,7 @@ impl DiskProperties {
             disk_size
         };
 
+        self.arrival = Self::arrival_of(&disk_image_path)?;
         self.image_id = image_id;
         self.nsectors = disk_size >> SECTOR_SHIFT;
 
@@ -1935,6 +1945,71 @@ mod tests {
             // Added status byte length.
             assert_eq!(vq.used.ring[0].get().len, vq.dtable[1].len.get() + 1);
             assert_eq!(mem.read_obj::<u32>(status_addr).unwrap(), VIRTIO_BLK_S_OK);
+        }
+    }
+
+    /// A read of a file that another process is still filling answers with what arrives, and
+    /// with an error where a piece does not.
+    #[test]
+    fn test_read_of_an_arriving_file() {
+        use std::os::unix::fs::FileExt;
+
+        use crate::devices::virtio::block::virtio::io::arrival;
+
+        for arrives in [true, false] {
+            let file = TempFile::new().unwrap();
+            file.as_file().set_len(4096).unwrap();
+            let path = file.as_path().to_str().unwrap().to_string();
+            let table_path = format!("{path}.arriving");
+            let words = [4096, arrival::MISSING].map(u32::to_ne_bytes).concat();
+            std::fs::write(&table_path, words).unwrap();
+            let mut block =
+                crate::devices::virtio::block::virtio::test_utils::default_block_with_path(
+                    path,
+                    FileEngineType::Sync,
+                );
+            let mem = default_mem();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, 16);
+            set_queue(&mut block, 0, vq.create_queue());
+            block.activate(mem.clone(), default_interrupt()).unwrap();
+            read_blk_req_descriptors(&vq);
+            let data_addr = GuestAddress(vq.dtable[1].addr.get());
+            mem.write_obj::<u32>(VIRTIO_BLK_T_IN, GuestAddress(vq.dtable[0].addr.get()))
+                .unwrap();
+            vq.dtable[1].len.set(512);
+
+            let table = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&table_path)
+                .unwrap();
+            let disk = file.as_file().try_clone().unwrap();
+            let filler = std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let mut state = [0; 4];
+                while u32::from_ne_bytes(state) != arrival::WANTED {
+                    assert!(started.elapsed().as_secs() < 10, "the read did not wait");
+                    table.read_exact_at(&mut state, 4).unwrap();
+                }
+                disk.write_all_at(&[7; 4096], 0).unwrap();
+                let state = if arrives { arrival::PRESENT } else { arrival::FAILED };
+                table.write_all_at(&state.to_ne_bytes(), 4).unwrap();
+            });
+            simulate_queue_event(&mut block, Some(true));
+            filler.join().unwrap();
+
+            let status = mem
+                .read_obj::<u8>(GuestAddress(vq.dtable[2].addr.get()))
+                .unwrap();
+            let mut data = [0; 512];
+            mem.read_slice(&mut data, data_addr).unwrap();
+            if arrives {
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_OK);
+                assert_eq!(data, [7; 512]);
+            } else {
+                assert_eq!(u32::from(status), VIRTIO_BLK_S_IOERR);
+            }
+            std::fs::remove_file(&table_path).unwrap();
         }
     }
 
