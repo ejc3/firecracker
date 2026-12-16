@@ -1,6 +1,7 @@
 // Copyright 2021 Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod arrival;
 pub mod async_io;
 pub mod format;
 pub mod sync_io;
@@ -29,6 +30,8 @@ pub enum FileEngineOk {
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum BlockIoError {
+    /// A piece of the drive's file did not arrive: {0}
+    Arrival(std::io::Error),
     /// Sync error: {0}
     Sync(SyncIoError),
     /// Async error: {0}
