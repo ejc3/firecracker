@@ -2098,6 +2098,19 @@
                 ]
             },
             {
+                "syscall": "fadvise64",
+                "comment": "POSIX_FADV_RANDOM on a drive's backing file when it is opened, so the host reads only what the guest asked for",
+                "args": [
+                    {
+                        "index": 3,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 1,
+                        "comment": "advice, the fourth argument of fadvise64(fd, offset, len, advice) on aarch64: POSIX_FADV_RANDOM"
+                    }
+                ]
+            },
+            {
                 "syscall": "openat",
                 "comment": "Used to open the replacement backing file during drive patch and rescan"
             },
