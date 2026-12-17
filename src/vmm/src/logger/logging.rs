@@ -3,8 +3,10 @@
 
 use std::fmt::Debug;
 use std::io::Write;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::thread;
 
@@ -34,6 +36,39 @@ pub static LOGGER: Logger = Logger(RwLock::new(LoggerConfiguration {
         show_log_origin: false,
     },
 }));
+
+/// What a signal handler needs of the configuration of [`LOGGER`]. It may not take the logger's
+/// lock.
+#[derive(Debug)]
+pub struct SignalLog {
+    fd: AtomicI32,
+    show_level: AtomicBool,
+    show_log_origin: AtomicBool,
+}
+
+/// The copy of [`LOGGER`]'s configuration for signal handlers.
+pub static SIGNAL_LOG: SignalLog = SignalLog {
+    fd: AtomicI32::new(libc::STDOUT_FILENO),
+    show_level: AtomicBool::new(false),
+    show_log_origin: AtomicBool::new(false),
+};
+
+impl SignalLog {
+    /// The descriptor of the log, or `None` when logging is off.
+    pub fn fd(&self) -> Option<RawFd> {
+        (log::max_level() >= log::LevelFilter::Error).then(|| self.fd.load(Ordering::Acquire))
+    }
+
+    /// Whether a line names its level.
+    pub fn show_level(&self) -> bool {
+        self.show_level.load(Ordering::Relaxed)
+    }
+
+    /// Whether a line names its file and line.
+    pub fn show_log_origin(&self) -> bool {
+        self.show_log_origin.load(Ordering::Relaxed)
+    }
+}
 
 /// Error type for [`Logger::init`].
 pub type LoggerInitError = log::SetLoggerError;
@@ -70,7 +105,12 @@ impl Logger {
                 .unwrap_or(DEFAULT_LEVEL),
         );
 
+        let for_signals = std::ptr::eq(self, &LOGGER).then_some(&SIGNAL_LOG);
         if let Some(file) = file {
+            // Before the old target is closed, so that `SIGNAL_LOG` never names a closed file.
+            if let Some(copy) = for_signals {
+                copy.fd.store(file.as_raw_fd(), Ordering::Release);
+            }
             guard.target = Some(file);
         }
 
@@ -80,6 +120,13 @@ impl Logger {
 
         if let Some(show_log_origin) = config.show_log_origin {
             guard.format.show_log_origin = show_log_origin;
+        }
+
+        if let Some(copy) = for_signals {
+            copy.show_level
+                .store(guard.format.show_level, Ordering::Relaxed);
+            copy.show_log_origin
+                .store(guard.format.show_log_origin, Ordering::Relaxed);
         }
 
         if let Some(module) = config.module {
@@ -105,11 +152,8 @@ pub struct LoggerConfiguration {
     pub filter: LogFilter,
     pub format: LogFormat,
 }
-/// An RwLock lets log() take a read lock, which a signal handler that logs can
-/// re-acquire as a nested read. Only update() takes the write lock, and it runs
-/// pre-boot (the API rejects ConfigureLogger once the VM starts), so at runtime
-/// no writer blocks a read and a running VM cannot hang. A signal during a
-/// pre-boot update() can still block.
+/// The logger allocates and takes this lock, so no signal handler may log through it. A handler
+/// writes its line itself, with [`SIGNAL_LOG`] (see `signal_handler`).
 #[derive(Debug)]
 pub struct Logger(pub RwLock<LoggerConfiguration>);
 

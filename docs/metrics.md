@@ -124,6 +124,12 @@ The metrics get flushed in two ways:
 - upon user demand, by issuing a `FlushMetrics` request. You can find how to use
   this request in the [actions API](api_requests/actions.md).
 
+When a signal ends Firecracker, it writes one more line. That line holds only
+`utc_timestamp_ms`, `id` and `properties` (when configured), `seccomp` and
+`signals`: the other
+metrics cannot be collected in a signal handler. Their counts since the last
+flush are lost.
+
 If the path provided is a named pipe, you can use the script below to read from
 it:
 

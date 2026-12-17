@@ -59,6 +59,12 @@ configuring these too, you can also pass the following optional parameters:
 logs.fifo --level Error --show-level --show-log-origin
 ```
 
+## Lines written when a signal ends Firecracker
+
+These lines do not go through the logger, because a signal handler may not take
+its locks. They have the logger's form, but the time is in UTC with a trailing
+`Z`, and the `module` filter does not apply to them.
+
 ## Reading from the logging destination
 
 The `logs.fifo` pipe will store the human readable logs, e.g. errors, warnings
