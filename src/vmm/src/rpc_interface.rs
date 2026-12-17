@@ -1375,6 +1375,7 @@ mod tests {
                 snapshot_path: PathBuf::new(),
                 mem_file_path: PathBuf::new(),
                 sync_snapshot_files: true,
+                base_mem_file_path: None,
             },
         )));
         check_unsupported(preboot_request(VmmAction::SendCtrlAltDel));

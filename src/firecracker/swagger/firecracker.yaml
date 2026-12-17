@@ -2062,6 +2062,13 @@ definitions:
       - mem_file_path
       - snapshot_path
     properties:
+      base_mem_file_path:
+        type: string
+        description:
+          The memory file that guest memory was restored from. Pages that are
+          not in memory are taken from it, not asked from the memory server.
+          Only for a Full snapshot into a new or empty mem_file_path, of a
+          microVM without a balloon or hotplugged memory. Refused otherwise.
       mem_file_path:
         type: string
         description: Path to the file that will contain the guest memory.
