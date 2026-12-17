@@ -115,6 +115,32 @@
                 "comment": "Used by the block device to read into guest memory, and by the imago VMDK disk image backend"
             },
             {
+                "syscall": "pwritev2",
+                "comment": "musl's pwrite and pwritev make this call first, and pwrite64 and pwritev only when the kernel refuses it",
+                "args": [
+                    {
+                        "index": 5,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 32,
+                        "comment": "RWF_NOAPPEND"
+                    }
+                ]
+            },
+            {
+                "syscall": "fcntl",
+                "comment": "Used by musl's pwrite and pwritev when the kernel does not know RWF_NOAPPEND: they look for O_APPEND before they fall back to pwrite64 and pwritev",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "FCNTL_F_GETFL"
+                    }
+                ]
+            },
+            {
                 "syscall": "pwritev",
                 "comment": "Used by the block device to write from guest memory"
             },
@@ -1946,6 +1972,32 @@
                 "comment": "Used by VFIO passthrough to read device PCI config and BAR regions on vCPU MMIO/PIO exits"
             },
             {
+                "syscall": "pwritev2",
+                "comment": "musl's pwrite and pwritev make this call first, and pwrite64 and pwritev only when the kernel refuses it",
+                "args": [
+                    {
+                        "index": 5,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 32,
+                        "comment": "RWF_NOAPPEND"
+                    }
+                ]
+            },
+            {
+                "syscall": "fcntl",
+                "comment": "Used by musl's pwrite and pwritev when the kernel does not know RWF_NOAPPEND: they look for O_APPEND before they fall back to pwrite64 and pwritev",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "FCNTL_F_GETFL"
+                    }
+                ]
+            },
+            {
                 "syscall": "pwrite64",
                 "comment": "Used by VFIO passthrough to write device PCI config and BAR regions on vCPU MMIO/PIO exits"
             }
@@ -1966,6 +2018,32 @@
             {
                 "syscall": "preadv",
                 "comment": "Used by SyncFileEngine to read into guest memory, and by imago to read VMDK extents"
+            },
+            {
+                "syscall": "pwritev2",
+                "comment": "musl's pwrite and pwritev make this call first, and pwrite64 and pwritev only when the kernel refuses it",
+                "args": [
+                    {
+                        "index": 5,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 32,
+                        "comment": "RWF_NOAPPEND"
+                    }
+                ]
+            },
+            {
+                "syscall": "fcntl",
+                "comment": "Used by musl's pwrite and pwritev when the kernel does not know RWF_NOAPPEND: they look for O_APPEND before they fall back to pwrite64 and pwritev",
+                "args": [
+                    {
+                        "index": 1,
+                        "type": "dword",
+                        "op": "eq",
+                        "val": 3,
+                        "comment": "FCNTL_F_GETFL"
+                    }
+                ]
             },
             {
                 "syscall": "pwritev",
