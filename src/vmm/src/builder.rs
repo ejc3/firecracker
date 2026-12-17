@@ -5,6 +5,7 @@
 
 use std::fmt::Debug;
 use std::io;
+use std::os::fd::AsRawFd;
 #[cfg(feature = "gdb")]
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
@@ -380,6 +381,14 @@ pub fn build_microvm_for_boot(
         &initrd,
         boot_cmdline,
     )?;
+
+    if vm_resources.machine_config.prefault_memory {
+        let vcpu_fds: Vec<_> = vcpus
+            .iter()
+            .map(|vcpu| vcpu.kvm_vcpu.fd.as_raw_fd())
+            .collect();
+        crate::vstate::prefault::prefault(kvm_vm.guest_memory(), &vcpu_fds);
+    }
 
     let vmm = Vmm {
         instance_info: instance_info.clone(),
