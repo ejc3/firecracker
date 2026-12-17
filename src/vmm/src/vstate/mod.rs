@@ -15,6 +15,8 @@ pub mod memory_slice;
 pub mod prefault;
 /// Resource manager for devices.
 pub mod resources;
+/// Module for saving the memory of a restored VM with the file it was restored from.
+pub mod save_from_base;
 /// Module with Vcpu implementation.
 pub mod vcpu;
 /// Module with Vm implementation.
