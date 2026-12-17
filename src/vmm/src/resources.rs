@@ -1812,6 +1812,7 @@ mod tests {
             huge_pages: Some(HugePageConfig::None),
             pcie_hotplug_ports: Some(0),
             mem_backend: Some(None),
+            prefault_memory: Some(false),
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         };
