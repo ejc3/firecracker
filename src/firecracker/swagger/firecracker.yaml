@@ -1858,6 +1858,13 @@ definitions:
           hot-plugged device, so this is the maximum number of devices that
           can be hot-plugged into the VM. Requires PCI to be enabled with the
           --enable-pci command line flag.
+      prefault_memory:
+        type: boolean
+        default: false
+        description: >-
+          Allocate all guest memory and map it into the guest before the vCPUs
+          start, so that the guest's first access to a page does not exit.
+          InstanceStart returns once this is done.
 
   MemoryBackend:
     type: object

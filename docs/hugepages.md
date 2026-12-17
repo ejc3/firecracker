@@ -85,6 +85,32 @@ size (in KiB) for each memory region as part of the initial handshake, as
 described in our documentation on
 [UFFD-assisted snapshot-restore](snapshotting/handling-page-faults-on-snapshot-resume.md).
 
+## Prefaulting Guest Memory
+
+A guest's first access to a page of its memory exits to the host, which
+allocates and clears the page. With 2MB pages this happens once per 2MB, but
+`Transparent` gets 2MB pages only while the host has free blocks of that size. A
+host whose memory is full of page cache has few of them, and then the guest
+exits once per 4K page.
+
+Setting `prefault_memory` to `true` in `/machine-config` does this work before
+the guest starts. One host thread per vCPU allocates guest memory with
+`madvise(MADV_POPULATE_WRITE)` and maps it into the guest with
+`KVM_PRE_FAULT_MEMORY`. It works with every value of `huge_pages`. The default is
+`false`.
+
+- The microVM uses all of its memory on the host from the start.
+- `InstanceStart` returns after the memory is prefaulted, so it takes longer the
+  larger the guest is.
+- `KVM_PRE_FAULT_MEMORY` needs an x86_64 host with Linux 6.11 or later.
+  Elsewhere the pages are allocated, and the first access to each still exits.
+- With `track_dirty_pages` KVM write-protects the pages it maps, so the first
+  write to each still exits.
+- It applies to a microVM that boots. A restored microVM ignores it. Memory added
+  by virtio-mem is not prefaulted.
+- A failure is logged, and the guest then faults in the rest of its memory
+  itself.
+
 ## Known Limitations
 
 Enabling dirty page tracking for hugepage memory negates the performance

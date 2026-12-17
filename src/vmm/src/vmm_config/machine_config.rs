@@ -141,6 +141,9 @@ pub struct MachineConfig {
     /// Number of PCIe root ports to create.
     #[serde(default)]
     pub pcie_hotplug_ports: u8,
+    /// Allocate all guest memory and map it into the guest before the vCPUs start.
+    #[serde(default)]
+    pub prefault_memory: bool,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -184,6 +187,7 @@ impl Default for MachineConfig {
             track_dirty_pages: false,
             huge_pages: HugePageConfig::None,
             pcie_hotplug_ports: 0,
+            prefault_memory: false,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         }
@@ -220,6 +224,9 @@ pub struct MachineConfigUpdate {
     /// Number of PCIe root ports to create.
     #[serde(default)]
     pub pcie_hotplug_ports: Option<u8>,
+    /// Allocate all guest memory and map it into the guest before the vCPUs start.
+    #[serde(default)]
+    pub prefault_memory: Option<bool>,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default)]
@@ -245,6 +252,7 @@ impl From<MachineConfig> for MachineConfigUpdate {
             track_dirty_pages: Some(cfg.track_dirty_pages),
             huge_pages: Some(cfg.huge_pages),
             pcie_hotplug_ports: Some(cfg.pcie_hotplug_ports),
+            prefault_memory: Some(cfg.prefault_memory),
             #[cfg(feature = "gdb")]
             gdb_socket_path: cfg.gdb_socket_path,
         }
@@ -321,6 +329,7 @@ impl MachineConfig {
             track_dirty_pages: update.track_dirty_pages.unwrap_or(self.track_dirty_pages),
             huge_pages: page_config,
             pcie_hotplug_ports,
+            prefault_memory: update.prefault_memory.unwrap_or(self.prefault_memory),
             #[cfg(feature = "gdb")]
             gdb_socket_path: update.gdb_socket_path.clone(),
         })
