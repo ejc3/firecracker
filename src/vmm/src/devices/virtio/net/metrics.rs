@@ -74,7 +74,7 @@
 //!   (i.e the number of times an API request failed). These metrics are reset upon flush.
 //!
 //! We use net::metrics::METRICS instead of adding an entry of NetDeviceMetrics
-//! in Net so that metrics are accessible to be flushed even from signal handlers.
+//! in Net so that metrics are accessible from every thread that flushes them.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};

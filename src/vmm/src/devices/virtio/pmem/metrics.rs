@@ -76,7 +76,7 @@
 //!
 //! We add PmemDeviceMetrics entries from pmem::metrics::METRICS into Pmem device instead of
 //! Pmem device having individual separate PmemDeviceMetrics entries because Pmem device is not
-//! accessible from signal handlers to flush metrics and pmem::metrics::METRICS is.
+//! accessible from the threads that flush metrics and pmem::metrics::METRICS is.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};

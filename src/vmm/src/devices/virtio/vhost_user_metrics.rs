@@ -70,7 +70,7 @@
 //!
 //! We add VhostUserDeviceMetrics entries from vhost_user_metrics::METRICS into vhost_user device
 //! instead of vhost_user device having individual separate VhostUserDeviceMetrics entries because
-//! vhost_user device is not accessible from signal handlers to flush metrics and
+//! vhost_user device is not accessible from the threads that flush metrics and
 //! vhost_user_metrics::METRICS is.
 
 use std::collections::BTreeMap;
