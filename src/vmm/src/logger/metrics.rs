@@ -70,7 +70,8 @@ use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::io::Write;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::os::fd::{AsRawFd, RawFd};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use serde::ser::SerializeMap;
@@ -98,6 +99,10 @@ pub static METRICS: Metrics = Metrics::new(FirecrackerMetrics::new());
 pub struct Metrics {
     // Metrics will get flushed here.
     metrics_buf: OnceLock<Mutex<FcLineWriter>>,
+    // The descriptor of the file in `metrics_buf`, or -1. A signal handler may not take the lock.
+    metrics_fd: AtomicI32,
+    // Whether a line is being written, so that the file may end in a part of one.
+    writing: AtomicBool,
     pub app_metrics: FirecrackerMetrics,
 }
 
@@ -106,6 +111,8 @@ impl Metrics {
     pub const fn new(app_metrics: FirecrackerMetrics) -> Metrics {
         Metrics {
             metrics_buf: OnceLock::new(),
+            metrics_fd: AtomicI32::new(-1),
+            writing: AtomicBool::new(false),
             app_metrics,
         }
     }
@@ -123,9 +130,23 @@ impl Metrics {
     ///
     /// * `metrics_dest` - Buffer for JSON formatted metrics. Needs to implement `Write` and `Send`.
     pub fn init(&self, metrics_dest: FcLineWriter) -> Result<(), MetricsError> {
+        let fd = metrics_dest.get_ref().as_raw_fd();
         self.metrics_buf
             .set(Mutex::new(metrics_dest))
-            .map_err(|_| MetricsError::AlreadyInitialized)
+            .map_err(|_| MetricsError::AlreadyInitialized)?;
+        self.metrics_fd.store(fd, Ordering::Release);
+        Ok(())
+    }
+
+    /// The descriptor metrics go to, once the metrics system is initialized.
+    pub fn fd(&self) -> Option<RawFd> {
+        let fd = self.metrics_fd.load(Ordering::Acquire);
+        (fd >= 0).then_some(fd)
+    }
+
+    /// Whether some thread is writing a line, which may be in the file in part.
+    pub fn is_writing(&self) -> bool {
+        self.writing.load(Ordering::Acquire)
     }
 
     /// Writes metrics to the destination provided as argument upon initialization of the metrics.
@@ -138,22 +159,18 @@ impl Metrics {
     /// is not meant to be used in a multithreaded scenario. The reason
     /// `metrics_buf` is enclosed in a `Mutex` is that `lazy_static` enforces
     /// thread-safety on all its members.
-    /// The only exception is for signal handlers that result in process exit, which may be run on
-    /// any thread. To prevent the race condition present in the serialisation step of
-    /// SharedIncMetrics, deadly signals use SharedStoreMetrics instead (which have a thread-safe
-    /// serialise implementation).
-    /// The only known caveat is that other metrics may not be properly written before exiting from
-    /// a signal handler. We make this compromise since the process will be killed anyway and the
-    /// important metric in this case is the signal one.
-    /// The alternative is to hold a Mutex over the entire function call, but this increases the
-    /// known deadlock potential.
+    /// A signal handler must not call it: it allocates and takes locks, which the interrupted
+    /// thread may hold. A handler that ends the process writes the counts of the signals itself
+    /// (see `signal_handler`).
     pub fn write(&self) -> Result<bool, MetricsError> {
         if let Some(lock) = self.metrics_buf.get() {
             let mut writer = lock.lock().expect("poisoned lock");
-            serde_json::to_writer(writer.by_ref(), &self.app_metrics)
-                .map_err(|err| MetricsError::Serde(err.to_string()))?;
-            writer.write_all(b"\n").map_err(MetricsError::Write)?;
-            Ok(true)
+            self.writing.store(true, Ordering::Release);
+            let written = serde_json::to_writer(writer.by_ref(), &self.app_metrics)
+                .map_err(|err| MetricsError::Serde(err.to_string()))
+                .and_then(|()| writer.write_all(b"\n").map_err(MetricsError::Write));
+            self.writing.store(false, Ordering::Release);
+            written.map(|()| true)
         } else {
             // If the metrics are not initialized, no error is thrown but we do let the user know
             // that metrics were not written.
@@ -347,6 +364,8 @@ impl ProcessTimeReporter {
 pub struct MetricsProperties {
     /// The properties, set once at metrics configuration time.
     inner: OnceLock<BTreeMap<String, String>>,
+    /// The same as a JSON object, for a signal handler, which may not serialize them.
+    json: OnceLock<String>,
 }
 
 impl Serialize for MetricsProperties {
@@ -365,13 +384,24 @@ impl MetricsProperties {
     pub const fn new() -> Self {
         Self {
             inner: OnceLock::new(),
+            json: OnceLock::new(),
         }
+    }
+
+    /// The properties as a JSON object, when set.
+    pub fn json(&self) -> Option<&str> {
+        self.json.get().map(String::as_str)
     }
 
     /// Sets the properties once. Returns an error if already set.
     pub fn set(&self, properties: BTreeMap<String, String>) -> Result<(), MetricsError> {
+        let json =
+            serde_json::to_string(&properties).map_err(|err| MetricsError::Serde(err.to_string()))?;
         self.inner
             .set(properties)
+            .map_err(|_| MetricsError::AlreadyInitialized)?;
+        self.json
+            .set(json)
             .map_err(|_| MetricsError::AlreadyInitialized)
     }
 }
@@ -731,7 +761,7 @@ impl SeccompMetrics {
 /// Metrics related to signals.
 /// Deadly signals must be of `SharedStoreMetric` type, since they can ever be either 0 or 1.
 /// This avoids a tricky race condition caused by the unatomic serialize method of
-/// `SharedIncMetric`, between two threads calling `METRICS.write()`.
+/// `SharedIncMetric`, between a flush and a signal handler that ends the process.
 #[derive(Debug, Default, Serialize)]
 pub struct SignalMetrics {
     /// Number of times that SIGBUS was handled.
@@ -968,6 +998,11 @@ impl InstanceIdField {
     /// Enables emission of the `id` field.
     pub fn enable(&self) {
         self.enabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the `id` field is emitted.
+    pub fn enabled(&self) -> bool {
+        self.enabled.load(Ordering::Relaxed)
     }
 }
 

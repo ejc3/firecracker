@@ -109,6 +109,7 @@ fn filter_thread_categories(map: BpfThreadMap) -> Result<BpfThreadMap, FilterErr
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
     use std::sync::Arc;
 
     use vmm::seccomp::BpfThreadMap;
@@ -325,6 +326,130 @@ mod tests {
                     "mbind({mode}, flags {flags}) was let through: wait status {status:#x}"
                 );
             }
+        }
+    }
+
+    /// The filters of this architecture, compiled from the source tree.
+    fn compiled_filters() -> BpfThreadMap {
+        let arch = std::env::consts::ARCH;
+        let compiled = TempFile::new().unwrap();
+        seccompiler::compile_bpf(
+            &format!(
+                "{}/../../resources/seccomp/{arch}-unknown-linux-musl.json",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+            arch,
+            compiled.as_path().to_str().unwrap(),
+            false,
+            false,
+        )
+        .unwrap();
+        let filters =
+            vmm::seccomp::deserialize_binary(std::fs::File::open(compiled.as_path()).unwrap())
+                .unwrap();
+        assert_eq!(filters.len(), 4);
+        filters
+    }
+
+    /// How a child process ends that installs `filter` and makes `call`.
+    fn status_under(filter: &vmm::seccomp::BpfProgram, call: impl Fn()) -> libc::c_int {
+        // SAFETY: the child makes system calls only: it installs the filter, runs `call` and
+        // leaves through exit_group, which every filter allows.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if vmm::seccomp::apply_filter(filter).is_err() {
+                // SAFETY: exit_group takes no pointers.
+                unsafe { libc::_exit(3) };
+            }
+            call();
+            // SAFETY: as above.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        // SAFETY: `pid` is this process's child and `status` is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        status
+    }
+
+    /// Every thread allocates, so every filter lets musl's malloc go on once `brk` has failed:
+    /// it then reserves pages with PROT_NONE and opens them one by one with mprotect, while it
+    /// holds its lock. A static-PIE binary gets there early, because its heap can lie right
+    /// below another mapping. No filter lets a page become executable.
+    #[test]
+    fn every_filter_lets_malloc_go_on_without_brk() {
+        const PAGE: usize = 4096;
+        let filters = compiled_filters();
+
+        // SAFETY: a new anonymous mapping, valid arguments.
+        let reserve = || unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                512 * PAGE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        let page = reserve();
+        assert_ne!(page, libc::MAP_FAILED);
+        let protect = |protection| {
+            // SAFETY: a page of this process that nothing else uses.
+            unsafe { libc::mprotect(page, PAGE, protection) };
+        };
+        for (thread, filter) in &filters {
+            let status = status_under(filter, || {
+                reserve();
+                protect(libc::PROT_READ | libc::PROT_WRITE);
+            });
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "{thread}: malloc's calls were not let through: wait status {status:#x}"
+            );
+            let status = status_under(filter, || protect(libc::PROT_READ | libc::PROT_EXEC));
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "{thread}: a page was made executable: wait status {status:#x}"
+            );
+        }
+    }
+
+    /// Since 1.2.6 musl's `pwrite` and `pwritev` call pwritev2 with RWF_NOAPPEND, and look at the
+    /// file's flags when the kernel refuses that. The filter of every thread that writes at an
+    /// offset lets both calls through, whichever musl the binary is linked with. No filter lets
+    /// pwritev2 through with another flag.
+    #[test]
+    fn every_filter_that_allows_pwrite_allows_what_musl_calls_for_it() {
+        const RWF_NOAPPEND: libc::c_int = 0x20;
+        let filters = compiled_filters();
+        let file = TempFile::new().unwrap();
+        let fd = file.as_file().as_raw_fd();
+        let byte = libc::iovec {
+            iov_base: std::ptr::from_ref(&0_u8).cast_mut().cast(),
+            iov_len: 1,
+        };
+        let write = |flags: libc::c_int| {
+            // SAFETY: one byte is read from `byte`, which outlives the call.
+            unsafe { libc::syscall(libc::SYS_pwritev2, fd, &byte, 1, 0, 0, flags) };
+        };
+        for thread in ["vmm", "vcpu", "blk_worker"] {
+            let status = status_under(&filters[thread], || {
+                write(RWF_NOAPPEND);
+                // SAFETY: the call takes no pointers.
+                unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            });
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "{thread}: pwrite's calls were not let through: wait status {status:#x}"
+            );
+        }
+        for (thread, filter) in &filters {
+            let status = status_under(filter, || write(RWF_NOAPPEND | libc::RWF_DSYNC));
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "{thread}: pwritev2 was let through with another flag: wait status {status:#x}"
+            );
         }
     }
 }
