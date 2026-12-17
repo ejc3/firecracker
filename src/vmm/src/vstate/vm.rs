@@ -1039,7 +1039,7 @@ pub(crate) mod tests {
     use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::kvm::Kvm;
     use crate::vstate::memory::test_utils::data_runs;
-    use crate::vstate::memory::{Bytes, GuestRegionType, HOLE_GRANULE, anonymous};
+    use crate::vstate::memory::{Bytes, GuestRegionType, HOLE_GRANULE, MIN_HOLE, anonymous};
 
     #[test]
     fn test_written_private_pages_are_the_written_ones() {
@@ -1372,16 +1372,16 @@ pub(crate) mod tests {
         vm
     }
 
-    // Offset of the one all-zero page in the guest memory of setup_vm_with_one_zero_page.
-    const ZERO_PAGE: usize = 2 * HOLE_GRANULE;
+    // Offset of the MIN_HOLE zero bytes in the guest memory of setup_vm_with_one_zero_run.
+    const ZERO_RUN: usize = 2 * HOLE_GRANULE;
 
-    // A VM with 1 MiB of guest memory holding 0x11 everywhere but one all-zero page at
-    // ZERO_PAGE. Returns the VM and its memory contents.
-    fn setup_vm_with_one_zero_page() -> (KvmVm, Vec<u8>) {
+    // A VM with 1 MiB of guest memory holding 0x11 everywhere but in the MIN_HOLE bytes at
+    // ZERO_RUN, which are zero. Returns the VM and its memory contents.
+    fn setup_vm_with_one_zero_run() -> (KvmVm, Vec<u8>) {
         let mem_size = mib_to_bytes(1);
         let vm = setup_vm_with_memory(mem_size);
         let mut contents = vec![0x11u8; mem_size];
-        contents[ZERO_PAGE..ZERO_PAGE + HOLE_GRANULE].fill(0);
+        contents[ZERO_RUN..ZERO_RUN + MIN_HOLE].fill(0);
         vm.guest_memory()
             .write_slice(&contents, GuestAddress(0))
             .unwrap();
@@ -1397,7 +1397,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_full_snapshot_overwrites_zero_pages_in_an_existing_file() {
-        let (vm, contents) = setup_vm_with_one_zero_page();
+        let (vm, contents) = setup_vm_with_one_zero_run();
         // A file of the snapshot's size full of 0xFF stands in for an earlier snapshot.
         let file = TempFile::new().unwrap();
         std::fs::write(file.as_path(), vec![0xFFu8; contents.len()]).unwrap();
@@ -1405,7 +1405,7 @@ pub(crate) mod tests {
         vm.snapshot_memory_to_path(file.as_path(), SnapshotType::Full, false)
             .unwrap();
 
-        // Seeking over the zero page would leave the old 0xFF bytes under it.
+        // Seeking over the zero pages would leave the old 0xFF bytes under it.
         assert_eq!(first_difference(file.as_path(), &contents), None);
     }
 
@@ -1443,7 +1443,7 @@ pub(crate) mod tests {
 
     #[test]
     fn test_full_snapshot_leaves_zero_pages_as_holes_in_an_empty_target() {
-        let (vm, contents) = setup_vm_with_one_zero_page();
+        let (vm, contents) = setup_vm_with_one_zero_run();
         // A path with no file yet, and a file of the wrong size, which the snapshot truncates.
         let dir = TempDir::new().unwrap();
         let new_path = dir.as_path().join("new");
@@ -1455,10 +1455,10 @@ pub(crate) mod tests {
                 .unwrap();
 
             let len = contents.len() as u64;
-            let (zero_page, page) = (ZERO_PAGE as u64, HOLE_GRANULE as u64);
+            let (zeros, end) = (ZERO_RUN as u64, (ZERO_RUN + MIN_HOLE) as u64);
             assert_eq!(
                 data_runs(&File::open(&path).unwrap()),
-                vec![(0, zero_page), (zero_page + page, len - zero_page - page)],
+                vec![(0, zeros), (end, len - end)],
                 "{path:?}"
             );
             assert_eq!(first_difference(&path, &contents), None, "{path:?}");
@@ -1488,10 +1488,11 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Writes two marks into the first 2 MiB of guest memory and returns them with their guest
-    /// addresses.
+    /// Writes two marks into the first 2 MiB of guest memory, with a hole between their pages, and
+    /// returns them with their guest addresses.
     fn write_marks(vm: &KvmVm) -> [(u64, [u8; 16]); 2] {
-        let marks = [(0, [0xab; 16]), (5 * host_page_size() as u64, [0xcd; 16])];
+        let second = (MIN_HOLE + host_page_size()) as u64;
+        let marks = [(0, [0xab; 16]), (second, [0xcd; 16])];
         for (addr, bytes) in &marks {
             vm.guest_memory()
                 .write_slice(bytes, GuestAddress(*addr))
