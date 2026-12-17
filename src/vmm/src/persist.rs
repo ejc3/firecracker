@@ -236,7 +236,16 @@ pub const SNAPSHOT_VERSION: Version = Version::new(13, 0, 0);
 /// upstream base, and when a commit of the chain changes a type that is saved.
 /// `test_the_layout_was_chosen_for_this_snapshot_version` fails when upstream's version moves
 /// under it.
-pub const FCVM_SNAPSHOT_LAYOUT: u32 = 1;
+///
+/// 101 is layout 1 with a guest that may send a block request in several pieces
+/// (`VIRTIO_BLK_F_SEG_MAX`). A build that reads only layout 1 fills the first piece of a read and
+/// drops a write, and leaves the status byte of the request as it was. The guest can take that for
+/// success, so such a build must not load it.
+pub const FCVM_SNAPSHOT_LAYOUT: u32 = 101;
+
+/// The layouts that this build loads: its own, and those whose state it decodes and whose guests
+/// ask nothing of it that it does not do.
+pub const FCVM_READABLE_SNAPSHOT_LAYOUTS: [u32; 2] = [FCVM_SNAPSHOT_LAYOUT, 1];
 
 /// Creates a Microvm snapshot.
 pub fn create_snapshot(

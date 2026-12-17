@@ -20,7 +20,7 @@ use crate::devices::virtio::block::virtio::device::{
 use crate::devices::virtio::block::virtio::metrics::BlockMetricsPerDevice;
 use crate::devices::virtio::device::VirtioDeviceType;
 use crate::devices::virtio::generated::virtio_blk::{
-    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO,
+    VIRTIO_BLK_F_DISCARD, VIRTIO_BLK_F_MQ, VIRTIO_BLK_F_RO, VIRTIO_BLK_F_SEG_MAX,
 };
 use crate::devices::virtio::persist::{PersistError, VirtioDeviceState};
 use crate::rate_limiter::RateLimiter;
@@ -172,8 +172,16 @@ impl Persist<'_> for VirtioBlock {
             });
         }
 
+        // A guest that was not offered several pieces per request sends one, and keeps the 0 that it
+        // was shown for them.
+        let seg_max = if state.virtio_state.avail_features & (1u64 << VIRTIO_BLK_F_SEG_MAX) != 0 {
+            u32::from(BLOCK_SEG_MAX)
+        } else {
+            0
+        };
         let config_space = ConfigSpace {
             capacity: resources[0].disk.nsectors.to_le(),
+            seg_max: seg_max.to_le(),
             blk_size: state.blk_size,
             topology: state.topology,
             discard_sector_alignment: state.discard_sector_alignment,
@@ -309,6 +317,38 @@ mod tests {
             restored_block.config().path_on_host,
             block.config().path_on_host
         );
+    }
+
+    /// A guest keeps what it was offered: a snapshot of a build that did not offer `seg_max` is
+    /// restored without it.
+    #[test]
+    fn test_seg_max_persistence() {
+        let disk = TempFile::new().unwrap();
+        disk.as_file().set_len(0x1000).unwrap();
+        let path = disk.as_path().to_str().unwrap().to_string();
+        let block = default_block_with_path(path, FileEngineType::Sync);
+        let mut state = block.save();
+        let restore = |state: &VirtioBlockState| {
+            VirtioBlock::restore(BlockConstructorArgs { mem: default_mem() }, state).unwrap()
+        };
+
+        let restored = restore(&state);
+        assert_eq!(restored.avail_features(), block.avail_features());
+        assert_eq!(restored.config_space, block.config_space);
+        assert_eq!(
+            u32::from_le(restored.config_space.seg_max),
+            u32::from(BLOCK_SEG_MAX)
+        );
+
+        state.virtio_state.avail_features &= !(1u64 << VIRTIO_BLK_F_SEG_MAX);
+        let restored = restore(&state);
+        assert_eq!(
+            restored.avail_features(),
+            block.avail_features() & !(1u64 << VIRTIO_BLK_F_SEG_MAX)
+        );
+        assert_eq!(restored.config_space.seg_max, 0);
+        // And so is a snapshot of the restored VM.
+        assert_eq!(restore(&restored.save()).config_space.seg_max, 0);
     }
 
     #[test]

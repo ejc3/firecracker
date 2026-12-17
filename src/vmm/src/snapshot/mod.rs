@@ -32,7 +32,7 @@ use crc64::crc64;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::persist::{FCVM_SNAPSHOT_LAYOUT, SNAPSHOT_VERSION};
+use crate::persist::{FCVM_READABLE_SNAPSHOT_LAYOUTS, FCVM_SNAPSHOT_LAYOUT, SNAPSHOT_VERSION};
 use crate::snapshot::crc::CRC64Writer;
 pub use crate::snapshot::persist::Persist;
 use crate::utils::Version;
@@ -63,8 +63,8 @@ fn layout_mark(layout: u32) -> [u8; LAYOUT_MARK_LEN] {
     mark
 }
 
-/// Checks that `buf`, the contents of a snapshot file, ends with the mark of the layout this
-/// build reads ([`FCVM_SNAPSHOT_LAYOUT`]) and returns what precedes it: the serialized
+/// Checks that `buf`, the contents of a snapshot file, ends with the mark of a layout this
+/// build reads ([`FCVM_READABLE_SNAPSHOT_LAYOUTS`]) and returns what precedes it: the serialized
 /// snapshot and its CRC.
 ///
 /// The mark is checked before anything is decoded, and it is the last thing in the file, after
@@ -79,8 +79,11 @@ fn strip_layout_mark(buf: &[u8]) -> Result<&[u8], SnapshotError> {
     if *mark != layout_mark(layout) {
         return Err(SnapshotError::NoLayoutMark);
     }
-    if layout != FCVM_SNAPSHOT_LAYOUT {
-        return Err(SnapshotError::InvalidLayout(layout, FCVM_SNAPSHOT_LAYOUT));
+    if !FCVM_READABLE_SNAPSHOT_LAYOUTS.contains(&layout) {
+        return Err(SnapshotError::InvalidLayout(
+            layout,
+            FCVM_READABLE_SNAPSHOT_LAYOUTS,
+        ));
     }
     Ok(snapshot)
 }
@@ -94,8 +97,8 @@ pub enum SnapshotError {
     InvalidFormatVersion(Version),
     /// Invalid data version: the snapshot has no layout mark, so another Firecracker build wrote it
     NoLayoutMark,
-    /// Invalid data version: the snapshot's state has layout {0} and this build reads layout {1}
-    InvalidLayout(u32, u32),
+    /// Invalid data version: the snapshot's state has layout {0} and this build reads layouts {1:?}
+    InvalidLayout(u32, [u32; FCVM_READABLE_SNAPSHOT_LAYOUTS.len()]),
     /// Magic value does not match arch: {0}
     InvalidMagic(u64),
     /// An error occurred during bitcode serialization: {0}
@@ -402,7 +405,7 @@ mod tests {
         let err = Snapshot::<MicrovmState>::load(&mut data.as_slice()).unwrap_err();
         assert!(
             matches!(err, SnapshotError::InvalidLayout(found, read)
-                if found == other && read == FCVM_SNAPSHOT_LAYOUT),
+                if found == other && read == FCVM_READABLE_SNAPSHOT_LAYOUTS),
             "{err}"
         );
         assert!(err.to_string().starts_with("Invalid data version"), "{err}");
@@ -437,8 +440,23 @@ mod tests {
     fn test_the_layout_was_chosen_for_this_snapshot_version() {
         assert_eq!(
             (SNAPSHOT_VERSION, FCVM_SNAPSHOT_LAYOUT),
-            (Version::new(13, 0, 0), 1)
+            (Version::new(13, 0, 0), 101)
         );
+    }
+
+    /// A file of the older layout that this build reads is loaded. What this build writes has
+    /// another number, so a build that reads only the older layout refuses it.
+    #[test]
+    fn test_an_older_readable_layout_is_loaded() {
+        let mut data = Vec::new();
+        Snapshot::new(MicrovmState::default())
+            .save(&mut data)
+            .unwrap();
+        let mark_at = data.len() - LAYOUT_MARK_LEN;
+        assert_eq!(data[mark_at..], layout_mark(101));
+        data[mark_at..].copy_from_slice(&layout_mark(1));
+        Snapshot::<MicrovmState>::load(&mut data.as_slice()).unwrap();
+        get_format_version(&mut data.as_slice()).unwrap();
     }
 
     #[test]
