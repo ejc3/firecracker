@@ -76,7 +76,7 @@
 //!
 //! We add BlockDeviceMetrics entries from block::metrics::METRICS into Block device instead of
 //! Block device having individual separate BlockDeviceMetrics entries because Block device is not
-//! accessible from signal handlers to flush metrics and block::metrics::METRICS is.
+//! accessible from the threads that flush metrics and block::metrics::METRICS is.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
