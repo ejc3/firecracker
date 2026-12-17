@@ -2,16 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs::File;
-use std::io::{ErrorKind, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 
-use vm_memory::{
-    GuestMemoryBackend, GuestMemoryError, ReadVolatile, VolatileMemoryError, VolatileSlice,
-    WriteVolatile,
-};
+use libc::iovec;
+use vm_memory::GuestMemoryError;
 
-use crate::vstate::memory::{Bitmap, GuestAddress, GuestMemoryMmap};
+use super::{iovecs, mark_dirty};
+use crate::devices::virtio::block::virtio::{BLOCK_SEG_MAX, DataPiece};
+use crate::vstate::memory::GuestMemoryMmap;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum SyncIoError {
@@ -19,8 +19,6 @@ pub enum SyncIoError {
     Discard(std::io::Error),
     /// Flush: {0}
     Flush(std::io::Error),
-    /// Seek: {0}
-    Seek(std::io::Error),
     /// SyncAll: {0}
     SyncAll(std::io::Error),
     /// Transfer: {0}
@@ -30,10 +28,62 @@ pub enum SyncIoError {
 #[derive(Debug)]
 pub struct SyncFileEngine {
     file: File,
+    // The host memory of the request being served. It is empty or stale between requests, and kept
+    // so that a request allocates nothing.
+    iovecs: Vec<iovec>,
 }
 
-// SAFETY: `File` is send and ultimately a POD.
+// SAFETY: `File` is `Send`, and `iovecs` is filled and used within one call.
 unsafe impl Send for SyncFileEngine {}
+
+#[derive(Debug, Clone, Copy)]
+enum Direction {
+    Read,
+    Write,
+}
+
+// `preadv` and `pwritev` refuse more buffers than this.
+const _: () = assert!(BLOCK_SEG_MAX as i64 <= libc::UIO_MAXIOV as i64);
+
+/// Transfers bytes between `file` at `offset` and the memory of `iovecs` with one system call, and
+/// returns how many.
+fn preadv_or_pwritev(
+    file: &File,
+    direction: Direction,
+    iovecs: &[iovec],
+    offset: u64,
+) -> std::io::Result<usize> {
+    let fd = file.as_raw_fd();
+    let num_iovecs = libc::c_int::try_from(iovecs.len()).unwrap();
+    let offset = libc::off_t::try_from(offset)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow"))?;
+    // SAFETY: `file` is a valid fd, and `iovecs` holds `num_iovecs` ranges that `iovecs()` checked
+    // to be guest memory, which the device keeps mapped.
+    let ret = unsafe {
+        match direction {
+            Direction::Read => libc::preadv(fd, iovecs.as_ptr(), num_iovecs, offset),
+            Direction::Write => libc::pwritev(fd, iovecs.as_ptr(), num_iovecs, offset),
+        }
+    };
+    usize::try_from(ret).map_err(|_| std::io::Error::last_os_error())
+}
+
+/// Takes the first `len` bytes off `iovecs` and returns what is left of them.
+fn skip_bytes(iovecs: &mut [iovec], mut len: usize) -> &mut [iovec] {
+    let mut whole = 0;
+    while let Some(iov) = iovecs.get(whole)
+        && iov.iov_len <= len
+    {
+        len -= iov.iov_len;
+        whole += 1;
+    }
+    let left = &mut iovecs[whole..];
+    if let Some(iov) = left.first_mut() {
+        iov.iov_base = iov.iov_base.wrapping_byte_add(len);
+        iov.iov_len -= len;
+    }
+    left
+}
 
 const BLKDISCARD: libc::Ioctl = 0x1277;
 const FALLOC_FL_KEEP_SIZE: libc::c_int = 0x01;
@@ -83,7 +133,10 @@ pub(super) fn file_discard_range(file: &File, range: (u64, u32)) -> Result<u32, 
 
 impl SyncFileEngine {
     pub fn from_file(file: File) -> SyncFileEngine {
-        SyncFileEngine { file }
+        SyncFileEngine {
+            file,
+            iovecs: Vec::new(),
+        }
     }
 
     pub fn file(&self) -> &File {
@@ -99,65 +152,70 @@ impl SyncFileEngine {
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: &[DataPiece],
         count: u32,
     ) -> Result<u32, SyncIoError> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(SyncIoError::Seek)?;
-        let slice = mem
-            .get_slice(addr, count as usize)
-            .map_err(SyncIoError::Transfer)?;
-        // SAFETY: `get_slice` checked that `count` bytes at this address are guest memory, which
-        // the device keeps mapped. The copy carries no bitmap: vm-memory would mark the whole
-        // remainder dirty if a read failed, so marking is done below for the bytes read.
-        let mut unmarked =
-            unsafe { VolatileSlice::new(slice.ptr_guard_mut().as_ptr(), count as usize) };
-
-        // Read until the buffer is full, then mark dirty exactly what was read. A failed `read`
-        // writes nothing, so what the earlier ones filled is all there is to mark either way.
-        let mut filled = 0;
-        let result = loop {
-            if unmarked.is_empty() {
-                break Ok(());
-            }
-            // `unmarked` carries no bitmap, so vm-memory marks nothing; see above.
-            #[expect(clippy::disallowed_methods)]
-            match self.file.read_volatile(&mut unmarked) {
-                Ok(0) => {
-                    break Err(VolatileMemoryError::IOError(std::io::Error::new(
-                        ErrorKind::UnexpectedEof,
-                        "failed to fill whole buffer",
-                    )));
-                }
-                Ok(read) => {
-                    filled += read;
-                    // `read` cannot exceed the slice's length.
-                    unmarked = unmarked.offset(read).unwrap();
-                }
-                Err(VolatileMemoryError::IOError(err)) if err.kind() == ErrorKind::Interrupted => {}
-                Err(err) => break Err(err),
-            }
-        };
-        slice.bitmap().mark_dirty(0, filled);
-        result.map_err(|err| SyncIoError::Transfer(err.into()))?;
-        Ok(count)
+        let (read, result) = self.transfer(Direction::Read, offset, mem, data, count);
+        // A `preadv` fills the pieces in order and a failed one writes nothing, so this is all
+        // that was written, whether or not the whole read succeeded.
+        mark_dirty(mem, data, read);
+        result.map(|()| count)
     }
 
     pub fn write(
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: &[DataPiece],
         count: u32,
     ) -> Result<u32, SyncIoError> {
-        self.file
-            .seek(SeekFrom::Start(offset))
-            .map_err(SyncIoError::Seek)?;
-        mem.get_slice(addr, count as usize)
-            .and_then(|slice| Ok(self.file.write_all_volatile(&slice)?))
-            .map_err(SyncIoError::Transfer)?;
-        Ok(count)
+        let (_, result) = self.transfer(Direction::Write, offset, mem, data, count);
+        result.map(|()| count)
+    }
+
+    /// Reads or writes the `count` bytes of the file at `offset` into or from `data`, whose lengths
+    /// add up to `count`. Also returns how many bytes were transferred, which is less than `count`
+    /// on an error.
+    fn transfer(
+        &mut self,
+        direction: Direction,
+        offset: u64,
+        mem: &GuestMemoryMmap,
+        data: &[DataPiece],
+        count: u32,
+    ) -> (usize, Result<(), SyncIoError>) {
+        self.iovecs.clear();
+        for iov in iovecs(mem, data) {
+            match iov {
+                Ok(iov) => self.iovecs.push(iov),
+                Err(err) => return (0, Err(SyncIoError::Transfer(err))),
+            }
+        }
+
+        let count = count as usize;
+        let mut done = 0;
+        let mut left = self.iovecs.as_mut_slice();
+        while done < count {
+            let result = preadv_or_pwritev(&self.file, direction, left, offset + done as u64);
+            let err = match result {
+                Ok(0) => std::io::Error::from(match direction {
+                    Direction::Read => ErrorKind::UnexpectedEof,
+                    Direction::Write => ErrorKind::WriteZero,
+                }),
+                Ok(transferred) => {
+                    done += transferred;
+                    left = skip_bytes(left, transferred);
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => err,
+            };
+            return (
+                done,
+                Err(SyncIoError::Transfer(GuestMemoryError::IOError(err))),
+            );
+        }
+        (done, Ok(()))
     }
 
     pub fn flush(&mut self) -> Result<(), SyncIoError> {
