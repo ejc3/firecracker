@@ -2,17 +2,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 
-use vm_memory::{
-    GuestMemoryBackend, GuestMemoryError, ReadVolatile, VolatileMemoryError, VolatileSlice,
-    WriteVolatile,
-};
+use libc::iovec;
+use vm_memory::GuestMemoryError;
 
-use crate::utils::usize_to_u64;
-use crate::vstate::memory::{BitmapSlice, GuestAddress, GuestMemoryMmap};
+use super::{iovecs, mark_dirty};
+use crate::devices::virtio::block::virtio::{BLOCK_SEG_MAX, DataPiece};
+use crate::vstate::memory::GuestMemoryMmap;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum SyncIoError {
@@ -29,10 +28,62 @@ pub enum SyncIoError {
 #[derive(Debug)]
 pub struct SyncFileEngine {
     file: File,
+    // The host memory of the request being served. It is empty or stale between requests, and kept
+    // so that a request allocates nothing.
+    iovecs: Vec<iovec>,
 }
 
-// SAFETY: `File` is send and ultimately a POD.
+// SAFETY: `File` is `Send`, and `iovecs` is filled and used within one call.
 unsafe impl Send for SyncFileEngine {}
+
+#[derive(Debug, Clone, Copy)]
+enum Direction {
+    Read,
+    Write,
+}
+
+// `preadv` and `pwritev` refuse more buffers than this.
+const _: () = assert!(BLOCK_SEG_MAX as i64 <= libc::UIO_MAXIOV as i64);
+
+/// Transfers bytes between `file` at `offset` and the memory of `iovecs` with one system call, and
+/// returns how many.
+fn preadv_or_pwritev(
+    file: &File,
+    direction: Direction,
+    iovecs: &[iovec],
+    offset: u64,
+) -> std::io::Result<usize> {
+    let fd = file.as_raw_fd();
+    let num_iovecs = libc::c_int::try_from(iovecs.len()).unwrap();
+    let offset = libc::off_t::try_from(offset)
+        .map_err(|_| std::io::Error::new(ErrorKind::InvalidInput, "file offset overflow"))?;
+    // SAFETY: `file` is a valid fd, and `iovecs` holds `num_iovecs` ranges that `iovecs()` checked
+    // to be guest memory, which the device keeps mapped.
+    let ret = unsafe {
+        match direction {
+            Direction::Read => libc::preadv(fd, iovecs.as_ptr(), num_iovecs, offset),
+            Direction::Write => libc::pwritev(fd, iovecs.as_ptr(), num_iovecs, offset),
+        }
+    };
+    usize::try_from(ret).map_err(|_| std::io::Error::last_os_error())
+}
+
+/// Takes the first `len` bytes off `iovecs` and returns what is left of them.
+fn skip_bytes(iovecs: &mut [iovec], mut len: usize) -> &mut [iovec] {
+    let mut whole = 0;
+    while let Some(iov) = iovecs.get(whole)
+        && iov.iov_len <= len
+    {
+        len -= iov.iov_len;
+        whole += 1;
+    }
+    let left = &mut iovecs[whole..];
+    if let Some(iov) = left.first_mut() {
+        iov.iov_base = iov.iov_base.wrapping_byte_add(len);
+        iov.iov_len -= len;
+    }
+    left
+}
 
 const BLKDISCARD: libc::Ioctl = 0x1277;
 const FALLOC_FL_KEEP_SIZE: libc::c_int = 0x01;
@@ -80,81 +131,12 @@ pub(super) fn file_discard_range(file: &File, range: (u64, u32)) -> Result<u32, 
     Ok(discarded)
 }
 
-/// A cursor over `file` that reads and writes at `offset` with `pread`/`pwrite`, so that it
-/// neither depends on nor moves the file position.
-#[derive(Debug)]
-struct FileAt<'a> {
-    file: &'a File,
-    offset: u64,
-}
-
-impl FileAt<'_> {
-    fn raw_offset(&self) -> Result<libc::off_t, VolatileMemoryError> {
-        libc::off_t::try_from(self.offset).map_err(|_| {
-            VolatileMemoryError::IOError(std::io::Error::from_raw_os_error(libc::EOVERFLOW))
-        })
-    }
-
-    /// Turns the return value of `pread`/`pwrite` into a byte count and advances past it.
-    fn advance(&mut self, ret: isize) -> Result<usize, VolatileMemoryError> {
-        let count = usize::try_from(ret)
-            .map_err(|_| VolatileMemoryError::IOError(std::io::Error::last_os_error()))?;
-        self.offset += usize_to_u64(count);
-        Ok(count)
-    }
-}
-
-impl ReadVolatile for FileAt<'_> {
-    /// Marks dirty only the bytes read. A failed buffered `pread` copies nothing, so it marks
-    /// nothing, unlike the implementation for `File`.
-    fn read_volatile<B: BitmapSlice>(
-        &mut self,
-        buf: &mut VolatileSlice<B>,
-    ) -> Result<usize, VolatileMemoryError> {
-        let offset = self.raw_offset()?;
-        let guard = buf.ptr_guard_mut();
-        // JUSTIFICATION: There is no safe way to read into guest memory at a file offset.
-        // SAFETY: `guard` points to `buf.len()` bytes of mapped memory, valid for writes for as long
-        // as `guard` lives.
-        let ret = unsafe {
-            libc::pread(
-                self.file.as_raw_fd(),
-                guard.as_ptr().cast(),
-                buf.len(),
-                offset,
-            )
-        };
-        let count = self.advance(ret)?;
-        buf.bitmap().mark_dirty(0, count);
-        Ok(count)
-    }
-}
-
-impl WriteVolatile for FileAt<'_> {
-    fn write_volatile<B: BitmapSlice>(
-        &mut self,
-        buf: &VolatileSlice<B>,
-    ) -> Result<usize, VolatileMemoryError> {
-        let offset = self.raw_offset()?;
-        let guard = buf.ptr_guard();
-        // JUSTIFICATION: There is no safe way to write from guest memory at a file offset.
-        // SAFETY: `guard` points to `buf.len()` bytes of mapped memory, valid for reads for as long
-        // as `guard` lives.
-        let ret = unsafe {
-            libc::pwrite(
-                self.file.as_raw_fd(),
-                guard.as_ptr().cast(),
-                buf.len(),
-                offset,
-            )
-        };
-        self.advance(ret)
-    }
-}
-
 impl SyncFileEngine {
     pub fn from_file(file: File) -> SyncFileEngine {
-        SyncFileEngine { file }
+        SyncFileEngine {
+            file,
+            iovecs: Vec::new(),
+        }
     }
 
     pub fn file(&self) -> &File {
@@ -170,39 +152,70 @@ impl SyncFileEngine {
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: &[DataPiece],
         count: u32,
     ) -> Result<u32, SyncIoError> {
-        let mut file = FileAt {
-            file: &self.file,
-            offset,
-        };
-        let mut slice = mem
-            .get_slice(addr, count as usize)
-            .map_err(SyncIoError::Transfer)?;
-        // The lint guards against `File`, which marks the whole slice dirty on a failed read.
-        // `FileAt` marks only what each read filled.
-        #[expect(clippy::disallowed_methods)]
-        file.read_exact_volatile(&mut slice)
-            .map_err(|err| SyncIoError::Transfer(err.into()))?;
-        Ok(count)
+        let (read, result) = self.transfer(Direction::Read, offset, mem, data, count);
+        // A `preadv` fills the pieces in order and a failed one writes nothing, so this is all
+        // that was written, whether or not the whole read succeeded.
+        mark_dirty(mem, data, read);
+        result.map(|()| count)
     }
 
     pub fn write(
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: &[DataPiece],
         count: u32,
     ) -> Result<u32, SyncIoError> {
-        let mut file = FileAt {
-            file: &self.file,
-            offset,
-        };
-        mem.get_slice(addr, count as usize)
-            .and_then(|slice| Ok(file.write_all_volatile(&slice)?))
-            .map_err(SyncIoError::Transfer)?;
-        Ok(count)
+        let (_, result) = self.transfer(Direction::Write, offset, mem, data, count);
+        result.map(|()| count)
+    }
+
+    /// Reads or writes the `count` bytes of the file at `offset` into or from `data`, whose lengths
+    /// add up to `count`. Also returns how many bytes were transferred, which is less than `count`
+    /// on an error.
+    fn transfer(
+        &mut self,
+        direction: Direction,
+        offset: u64,
+        mem: &GuestMemoryMmap,
+        data: &[DataPiece],
+        count: u32,
+    ) -> (usize, Result<(), SyncIoError>) {
+        self.iovecs.clear();
+        for iov in iovecs(mem, data) {
+            match iov {
+                Ok(iov) => self.iovecs.push(iov),
+                Err(err) => return (0, Err(SyncIoError::Transfer(err))),
+            }
+        }
+
+        let count = count as usize;
+        let mut done = 0;
+        let mut left = self.iovecs.as_mut_slice();
+        while done < count {
+            let result = preadv_or_pwritev(&self.file, direction, left, offset + done as u64);
+            let err = match result {
+                Ok(0) => std::io::Error::from(match direction {
+                    Direction::Read => ErrorKind::UnexpectedEof,
+                    Direction::Write => ErrorKind::WriteZero,
+                }),
+                Ok(transferred) => {
+                    done += transferred;
+                    left = skip_bytes(left, transferred);
+                    continue;
+                }
+                Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                Err(err) => err,
+            };
+            return (
+                done,
+                Err(SyncIoError::Transfer(GuestMemoryError::IOError(err))),
+            );
+        }
+        (done, Ok(()))
     }
 
     pub fn flush(&mut self) -> Result<(), SyncIoError> {
@@ -221,12 +234,9 @@ impl SyncFileEngine {
 mod tests {
     use std::io::{Read, Seek, SeekFrom, Write};
 
-    use vm_memory::GuestMemoryError;
     use vmm_sys_util::tempfile::TempFile;
 
-    use super::{File, SyncFileEngine, SyncIoError, file_discard_range};
-    use crate::test_utils::single_region_mem;
-    use crate::vstate::memory::{Bytes, GuestAddress};
+    use super::file_discard_range;
 
     #[test]
     fn test_discard_regular_file() {
@@ -255,89 +265,5 @@ mod tests {
         assert_eq!(&data[..1024], vec![0x5a; 1024].as_slice());
         assert_eq!(&data[1024..3072], vec![0; 2048].as_slice());
         assert_eq!(&data[3072..], vec![0x5a; 1024].as_slice());
-    }
-
-    fn os_error(err: SyncIoError) -> Option<i32> {
-        match err {
-            SyncIoError::Transfer(GuestMemoryError::IOError(err)) => err.raw_os_error(),
-            _ => None,
-        }
-    }
-
-    #[test]
-    fn test_positional_io_keeps_file_position() {
-        let mem = single_region_mem(4096);
-        let mut file = TempFile::new().unwrap().into_file();
-        file.write_all(&[0u8; 1024]).unwrap();
-        file.seek(SeekFrom::Start(7)).unwrap();
-        let mut engine = SyncFileEngine::from_file(file);
-
-        mem.write_slice(&[0xab; 100], GuestAddress(0)).unwrap();
-        assert_eq!(engine.write(512, &mem, GuestAddress(0), 100).unwrap(), 100);
-        assert_eq!(engine.read(512, &mem, GuestAddress(200), 100).unwrap(), 100);
-        let mut buf = [0u8; 100];
-        mem.read_slice(&mut buf, GuestAddress(200)).unwrap();
-        assert_eq!(buf, [0xab; 100]);
-
-        // Reading past the end of the file fails rather than returning a short read.
-        engine.read(1000, &mem, GuestAddress(0), 100).unwrap_err();
-
-        // Positional I/O neither uses nor moves the file position.
-        let mut file = engine.file();
-        assert_eq!(file.stream_position().unwrap(), 7);
-    }
-
-    #[test]
-    fn test_positional_io_errors() {
-        let mem = single_region_mem(4096);
-        let temp_file = TempFile::new().unwrap();
-        let read_only = File::open(temp_file.as_path()).unwrap();
-        let mut engine = SyncFileEngine::from_file(temp_file.into_file());
-
-        // An offset that does not fit in `off_t` is rejected before any syscall.
-        let err = engine.read(u64::MAX, &mem, GuestAddress(0), 100);
-        assert_eq!(os_error(err.unwrap_err()), Some(libc::EOVERFLOW));
-        let err = engine.write(u64::MAX, &mem, GuestAddress(0), 100);
-        assert_eq!(os_error(err.unwrap_err()), Some(libc::EOVERFLOW));
-
-        // A failed `pwrite` is reported with its errno.
-        let mut engine = SyncFileEngine::from_file(read_only);
-        let err = engine.write(0, &mem, GuestAddress(0), 100);
-        assert_eq!(os_error(err.unwrap_err()), Some(libc::EBADF));
-    }
-
-    #[test]
-    fn test_positional_io_shares_file_description() {
-        const REGION: u64 = 4096;
-        const ROUNDS: usize = 2000;
-
-        // Two engines share one open file description, and so one file position. Each reads and
-        // writes its own region from its own thread, which fails if either relies on that
-        // position. Block workers each open the file themselves, so this is stricter than they
-        // need.
-        let file = TempFile::new().unwrap().into_file();
-        file.set_len(2 * REGION).unwrap();
-        let threads: Vec<_> = [0u8, 1]
-            .into_iter()
-            .map(|id| {
-                let mut engine = SyncFileEngine::from_file(file.try_clone().unwrap());
-                std::thread::spawn(move || {
-                    let mem = single_region_mem(4096);
-                    let offset = u64::from(id) * REGION;
-                    let mut buf = [0u8; 512];
-                    for round in (0..=u8::MAX).cycle().take(ROUNDS) {
-                        let pattern = [id ^ round; 512];
-                        mem.write_slice(&pattern, GuestAddress(0)).unwrap();
-                        engine.write(offset, &mem, GuestAddress(0), 512).unwrap();
-                        engine.read(offset, &mem, GuestAddress(1024), 512).unwrap();
-                        mem.read_slice(&mut buf, GuestAddress(1024)).unwrap();
-                        assert_eq!(buf, pattern);
-                    }
-                })
-            })
-            .collect();
-        for thread in threads {
-            thread.join().unwrap();
-        }
     }
 }

@@ -115,7 +115,11 @@
             },
             {
                 "syscall": "preadv",
-                "comment": "Used by the imago VMDK disk image backend"
+                "comment": "Used by the block device to read into guest memory, and by the imago VMDK disk image backend"
+            },
+            {
+                "syscall": "pwritev",
+                "comment": "Used by the block device to write from guest memory"
             },
             {
                 "syscall": "readlink",
@@ -1109,11 +1113,11 @@
             },
             {
                 "syscall": "pread64",
-                "comment": "Used by VFIO hotplug for reading device PCI config space, and by the block device Sync engine to read at the request offset"
+                "comment": "Used by VFIO hotplug for reading device PCI config space"
             },
             {
                 "syscall": "pwrite64",
-                "comment": "Used by VFIO hotplug for writing device PCI config space, and by the block device Sync engine to write at the request offset"
+                "comment": "Used by VFIO hotplug for writing device PCI config space"
             },
             {
                 "syscall": "ioctl",
@@ -2212,7 +2216,11 @@
             },
             {
                 "syscall": "preadv",
-                "comment": "Used by imago to read VMDK extents"
+                "comment": "Used by SyncFileEngine to read into guest memory, and by imago to read VMDK extents"
+            },
+            {
+                "syscall": "pwritev",
+                "comment": "Used by SyncFileEngine to write from guest memory"
             },
             {
                 "syscall": "epoll_ctl"
@@ -2220,14 +2228,6 @@
             {
                 "syscall": "lseek",
                 "comment": "Used to get the size of an updated drive"
-            },
-            {
-                "syscall": "pread64",
-                "comment": "Used by the block device Sync engine to read at the request offset"
-            },
-            {
-                "syscall": "pwrite64",
-                "comment": "Used by the block device Sync engine to write at the request offset"
             },
             {
                 "syscall": "futex",
