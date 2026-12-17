@@ -36,9 +36,9 @@ endpoint or configured through the config file. The first drive marked as
 `is_root_device` becomes `/dev/vda` in the guest; the remaining drives appear in
 the order they were configured.
 
-Host IO is performed either synchronously (via blocking `read`/`write`/`fsync`
-system calls) or asynchronously (via `io_uring`). The engine is selectable per
-drive; see [IO Engine](#io-engine).
+Host IO is performed either synchronously (via blocking
+`preadv`/`pwritev`/`fsync` system calls) or asynchronously (via `io_uring`). The
+engine is selectable per drive; see [IO Engine](#io-engine).
 
 ## Setting up the Virtio-block Device
 
@@ -92,11 +92,29 @@ See [block-caching.md](api_requests/block-caching.md) for more information.
 
 The `io_engine` field selects the host-side IO backend:
 
-- `Sync` (default) — blocking `read`/`write` syscalls.
+- `Sync` (default) — blocking `preadv`/`pwritev` syscalls.
 - `Async` — `io_uring`-based, supports multiple in-flight requests. Requires
   host kernel >= 5.10.51. Currently in **developer preview**.
 
 See [block-io-engine.md](api_requests/block-io-engine.md) for more information.
+
+### Request Size
+
+The device offers `VIRTIO_BLK_F_SEG_MAX`: one request can read into or write
+from up to 254 separate pieces of guest memory. A guest without the feature
+sends a request for each contiguous piece, for example 32 requests for a 128 KiB
+read into scattered 4 KiB pages. To see what a guest uses, run in it:
+
+```bash
+cat /sys/block/vda/queue/max_segments
+```
+
+The `ops` bucket of a drive's rate limiter counts a request once, however many
+pieces it has, and the `bandwidth` bucket counts its bytes.
+
+A microVM keeps what it was offered at boot. One that is restored from a
+snapshot of a Firecracker build without the feature goes on with one piece per
+request.
 
 ### Threaded Mode and Multiqueue
 
