@@ -32,7 +32,12 @@ pub const MAX_DISCARD_SECTORS: u32 = (128_u32 << 20) / SECTOR_SIZE;
 pub const DEFAULT_BLOCK_NUM_QUEUES: u16 = 1;
 
 pub const BLOCK_QUEUE_SIZE: u16 = FIRECRACKER_MAX_QUEUE_SIZE;
-// The virtio queue can hold up to 256 descriptors, but 1 request spreads across 2-3 descriptors.
+/// The most pieces of guest memory that one request may name for its data, offered to the guest as
+/// `seg_max`. A request also takes a descriptor for its header and one for its status, and the
+/// queue holds no indirect descriptors, so this is all that a request can name.
+pub const BLOCK_SEG_MAX: u16 = BLOCK_QUEUE_SIZE - 2;
+
+// The virtio queue can hold up to 256 descriptors, and a request takes at least 2 of them.
 // So we can use 128 IO_URING entries without ever triggering a FullSq Error.
 /// Maximum number of io uring entries we allow in the queue.
 pub const IO_URING_NUM_ENTRIES: u16 = 128;
@@ -44,6 +49,8 @@ pub enum VirtioBlockError {
     Config,
     /// Guest gave us too few descriptors in a descriptor chain.
     DescriptorChainTooShort,
+    /// Guest gave us more descriptors in a descriptor chain than a request can have.
+    DescriptorChainTooLong,
     /// Guest gave us a descriptor that was too short to use.
     DescriptorLengthTooSmall,
     /// Getting a block's metadata fails for any reason: {0}

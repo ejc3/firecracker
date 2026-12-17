@@ -1238,17 +1238,23 @@ mod tests {
     use crate::devices::virtio::block::virtio::io::format::vmdk::tests::create_test_vmdk;
     use crate::devices::virtio::block::virtio::request::*;
     use crate::devices::virtio::block::virtio::test_utils::{
-        RequestDescriptorChain, default_block, default_mq_block, default_threaded_block,
-        read_blk_req_descriptors, set_queue, set_rate_limiter, simulate_async_completion_event,
+        RequestDescriptorChain, SCATTERED_STATUS_ADDR, default_block, default_config,
+        default_mq_block, default_threaded_block, read_blk_req_descriptors, set_queue,
+        set_rate_limiter, set_scattered_request, simulate_async_completion_event,
         simulate_queue_and_async_completion_events, simulate_queue_event,
     };
-    use crate::devices::virtio::block::virtio::{DEFAULT_BLOCK_NUM_QUEUES, IO_URING_NUM_ENTRIES};
+    use crate::devices::virtio::block::virtio::{
+        BLOCK_SEG_MAX, DEFAULT_BLOCK_NUM_QUEUES, IO_URING_NUM_ENTRIES,
+    };
     use crate::devices::virtio::queue::{VIRTQ_DESC_F_NEXT, VIRTQ_DESC_F_WRITE};
     use crate::devices::virtio::test_utils::{VirtQueue, default_interrupt, default_mem};
     use crate::rate_limiter::{TokenBucket, TokenType};
     use crate::seccomp::BPF_MAX_LEN;
-    use crate::vstate::memory::{Address, Bytes, GuestAddress};
+    use crate::test_utils::single_region_mem_dirty_tracking;
+    use crate::utils::u64_to_usize;
+    use crate::vstate::memory::{Address, Bitmap, Bytes, GuestAddress, GuestMemoryExtension};
     use utils::time::MockClock;
+    use vm_memory::GuestMemoryBackend;
 
     #[test]
     fn test_calculate_blk_size_and_topology() {
@@ -1397,13 +1403,10 @@ mod tests {
         assert!(pages <= 2, "{pages} pages resident after one 4 KiB read");
     }
 
-    /// A drive's backing file is opened by the VMM thread when the drive is attached, and by
-    /// the drive's worker thread when a drive that runs on worker threads is patched. The
-    /// open asks the file's filesystem for its type and may advise the kernel about
-    /// readahead, so both thread categories of the shipped filters allow both calls: a
-    /// category without them ends the process at the patch.
-    #[test]
-    fn test_both_threads_that_open_a_backing_file_may_make_its_calls() {
+    /// The system calls that the shipped seccomp filters allow the threads that serve a drive (the
+    /// VMM thread, and the drive's workers when it has `num_queues`), by architecture and thread.
+    fn syscalls_of_the_threads_that_serve_a_drive() -> Vec<(String, Vec<String>)> {
+        let mut allowed = Vec::new();
         for arch in ["aarch64", "x86_64"] {
             let path = format!(
                 "{}/../../resources/seccomp/{arch}-unknown-linux-musl.json",
@@ -1412,15 +1415,44 @@ mod tests {
             let filter: serde_json::Value =
                 serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
             for category in ["vmm", "blk_worker"] {
-                let calls: Vec<&str> = filter[category]["filter"]
+                let calls = filter[category]["filter"]
                     .as_array()
                     .unwrap()
                     .iter()
-                    .map(|rule| rule["syscall"].as_str().unwrap())
+                    .map(|rule| rule["syscall"].as_str().unwrap().to_string())
                     .collect();
-                for call in ["fstatfs", "fadvise64"] {
-                    assert!(calls.contains(&call), "{arch} {category}: no {call}");
-                }
+                allowed.push((format!("{arch} {category}"), calls));
+            }
+        }
+        allowed
+    }
+
+    /// A drive's backing file is opened by the VMM thread when the drive is attached, and by
+    /// the drive's worker thread when a drive that runs on worker threads is patched. The
+    /// open asks the file's filesystem for its type and may advise the kernel about
+    /// readahead, so both thread categories of the shipped filters allow both calls: a
+    /// category without them ends the process at the patch.
+    #[test]
+    fn test_both_threads_that_open_a_backing_file_may_make_its_calls() {
+        for (thread, calls) in syscalls_of_the_threads_that_serve_a_drive() {
+            for needed in ["fstatfs", "fadvise64"] {
+                assert!(
+                    calls.iter().any(|call| call == needed),
+                    "{thread}: no {needed}"
+                );
+            }
+        }
+    }
+
+    /// The sync engine reads and writes with these calls.
+    #[test]
+    fn test_both_threads_that_serve_a_drive_may_read_and_write_it() {
+        for (thread, calls) in syscalls_of_the_threads_that_serve_a_drive() {
+            for needed in ["preadv", "pwritev"] {
+                assert!(
+                    calls.iter().any(|call| call == needed),
+                    "{thread}: no {needed}"
+                );
             }
         }
     }
@@ -1533,7 +1565,11 @@ mod tests {
             };
             assert_eq!(engine.disk_size(), original_nsectors << SECTOR_SHIFT);
             let mem = default_mem();
-            engine.read(0, &mem, GuestAddress(0), 512).unwrap();
+            let piece = DataPiece {
+                addr: GuestAddress(0),
+                len: 512,
+            };
+            engine.read(0, &mem, &[piece], 512).unwrap();
             let mut buf = [0u8; 28];
             mem.read_slice(&mut buf, GuestAddress(0)).unwrap();
             assert_eq!(&buf, b"Hello VMDK from Firecracker!");
@@ -2453,6 +2489,234 @@ mod tests {
                 assert_eq!(vq.used.ring[0].get().id, 0);
                 assert_eq!(vq.used.ring[0].get().len, 0);
             }
+        }
+    }
+
+    const PAGE: u64 = 0x1000;
+    /// The first page after everything that a scattered request puts into memory besides data.
+    const SCATTERED_DATA: u64 = 0x10_0000;
+
+    /// Pieces of `count` lengths that are no multiple of a sector or a page, whose sum is a multiple
+    /// of a sector, each on two pages of its own that it does not fill. In memory they lie in the
+    /// opposite order of the disk.
+    fn scattered_pieces(count: u32) -> Vec<(u64, u32)> {
+        let mut pieces: Vec<_> = (0..count)
+            .map(|i| {
+                let slot = SCATTERED_DATA + u64::from(count - 1 - i) * 3 * PAGE;
+                (slot + 100 + u64::from(i), 4000 + i)
+            })
+            .collect();
+        let sum: u32 = pieces.iter().map(|piece| piece.1).sum();
+        pieces.last_mut().unwrap().1 += sum.next_multiple_of(SECTOR_SIZE) - sum;
+        pieces
+    }
+
+    /// A block device on `disk`, and guest memory for it that tracks dirty pages.
+    fn scattered_block(disk: &TempFile, engine: FileEngineType) -> (VirtioBlock, GuestMemoryMmap) {
+        let path = disk.as_path().to_str().unwrap().to_string();
+        let mut config = default_config(path.clone(), engine);
+        // Drives with the same id share their metrics.
+        config.drive_id = path;
+        let mem = single_region_mem_dirty_tracking(0x100_0000);
+        (VirtioBlock::new(config).unwrap(), mem)
+    }
+
+    /// Runs the request that is available in `vq` and returns its used length and its status.
+    fn run_scattered(block: &mut VirtioBlock, mem: &GuestMemoryMmap, vq: &VirtQueue) -> (u32, u32) {
+        set_queue(block, 0, vq.create_queue());
+        block.activate(mem.clone(), default_interrupt()).unwrap();
+        mem.reset_dirty();
+        simulate_queue_and_async_completion_events(block, true);
+        block.commit_dirty();
+        assert_eq!(vq.used.idx.get(), 1);
+        assert_eq!(vq.used.ring[0].get().id, 0);
+        let status: u8 = mem.read_obj(SCATTERED_STATUS_ADDR).unwrap();
+        (vq.used.ring[0].get().len, u32::from(status))
+    }
+
+    /// Asserts that the data area of guest memory holds `data` in `pieces` and 0 elsewhere, and
+    /// that exactly the pages of `pieces` are dirty.
+    fn assert_scattered(mem: &GuestMemoryMmap, pieces: &[(u64, u32)], data: &[u8]) {
+        let mut expected = vec![0; 0x100_0000 - u64_to_usize(SCATTERED_DATA)];
+        let mut dirty = std::collections::BTreeSet::new();
+        let mut done = 0;
+        for &(addr, len) in pieces {
+            let start = u64_to_usize(addr - SCATTERED_DATA);
+            let len = (len as usize).min(data.len() - done);
+            expected[start..start + len].copy_from_slice(&data[done..done + len]);
+            done += len;
+            if len > 0 {
+                dirty.extend(addr / PAGE..=(addr + len as u64 - 1) / PAGE);
+            }
+        }
+        assert_eq!(done, data.len());
+        let mut actual = vec![0; expected.len()];
+        mem.read_slice(&mut actual, GuestAddress(SCATTERED_DATA))
+            .unwrap();
+        assert!(actual == expected, "wrong contents of guest memory");
+        for page in SCATTERED_DATA / PAGE..0x100_0000 / PAGE {
+            let slice = mem.get_slice(GuestAddress(page * PAGE), 1).unwrap();
+            assert_eq!(
+                slice.bitmap().dirty_at(0),
+                dirty.contains(&page),
+                "{page:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_read_into_several_pieces() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            for count in [1, 2, u32::from(BLOCK_SEG_MAX)] {
+                let pieces = scattered_pieces(count);
+                let len: u32 = pieces.iter().map(|piece| piece.1).sum();
+                let disk = TempFile::new().unwrap();
+                let contents = vmm_sys_util::rand::rand_bytes(len as usize + 1024);
+                disk.as_file().write_all(&contents).unwrap();
+                let (mut block, mem) = scattered_block(&disk, engine);
+                let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+
+                let header = RequestHeader::new(VIRTIO_BLK_T_IN, 1);
+                set_scattered_request(&vq, header, &pieces, VIRTQ_DESC_F_WRITE);
+                assert_eq!(
+                    run_scattered(&mut block, &mem, &vq),
+                    (len + 1, VIRTIO_BLK_S_OK)
+                );
+                assert_scattered(&mem, &pieces, &contents[512..][..len as usize]);
+                assert_eq!(block.metrics.read_count.count(), 1);
+                assert_eq!(block.metrics.read_bytes.count(), u64::from(len));
+            }
+        }
+    }
+
+    #[test]
+    fn test_write_from_several_pieces() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            for count in [1, 2, u32::from(BLOCK_SEG_MAX)] {
+                let pieces = scattered_pieces(count);
+                let len: u32 = pieces.iter().map(|piece| piece.1).sum();
+                let disk = TempFile::new().unwrap();
+                disk.as_file().set_len(u64::from(len) + 1024).unwrap();
+                let (mut block, mem) = scattered_block(&disk, engine);
+                let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+
+                let mut expected = vec![0; 512];
+                for &(addr, len) in &pieces {
+                    let data = vmm_sys_util::rand::rand_bytes(len as usize);
+                    mem.write_slice(&data, GuestAddress(addr)).unwrap();
+                    expected.extend(data);
+                }
+                expected.extend([0; 512]);
+                let header = RequestHeader::new(VIRTIO_BLK_T_OUT, 1);
+                set_scattered_request(&vq, header, &pieces, 0);
+                assert_eq!(run_scattered(&mut block, &mem, &vq), (1, VIRTIO_BLK_S_OK));
+                let actual = std::fs::read(disk.as_path()).unwrap();
+                assert!(actual == expected, "wrong contents of the disk");
+                assert_eq!(block.metrics.write_count.count(), 1);
+                assert_eq!(block.metrics.write_bytes.count(), u64::from(len));
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_piece_outside_guest_memory_fails_the_whole_request() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            // Wholly outside, and across the end.
+            for bad in [(0x100_0000, 512), (0x100_0000 - 256, 512)] {
+                let pieces = [(SCATTERED_DATA, 512), bad, (SCATTERED_DATA + PAGE, 512)];
+                let disk = TempFile::new().unwrap();
+                disk.as_file().write_all(&[0x5a; 4096]).unwrap();
+
+                let (mut block, mem) = scattered_block(&disk, engine);
+                let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+                let header = RequestHeader::new(VIRTIO_BLK_T_IN, 0);
+                set_scattered_request(&vq, header, &pieces, VIRTQ_DESC_F_WRITE);
+                assert_eq!(
+                    run_scattered(&mut block, &mem, &vq),
+                    (1, VIRTIO_BLK_S_IOERR)
+                );
+                assert_scattered(&mem, &pieces[..1], &[]);
+
+                let (mut block, mem) = scattered_block(&disk, engine);
+                let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+                let header = RequestHeader::new(VIRTIO_BLK_T_OUT, 0);
+                set_scattered_request(&vq, header, &pieces, 0);
+                assert_eq!(
+                    run_scattered(&mut block, &mem, &vq),
+                    (1, VIRTIO_BLK_S_IOERR)
+                );
+                assert_eq!(std::fs::read(disk.as_path()).unwrap(), [0x5a; 4096]);
+            }
+        }
+    }
+
+    /// A guest may name the same memory twice. What it then holds is the guest's problem, and the
+    /// rest of its memory is not touched.
+    #[test]
+    fn test_overlapping_pieces() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let disk = TempFile::new().unwrap();
+            disk.as_file().write_all(&[0x5a; 4096]).unwrap();
+            let (mut block, mem) = scattered_block(&disk, engine);
+            let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+            let at = SCATTERED_DATA + 256;
+            let header = RequestHeader::new(VIRTIO_BLK_T_IN, 0);
+            set_scattered_request(
+                &vq,
+                header,
+                &[(at, 1024), (at + 512, 1024), (at, 1024)],
+                VIRTQ_DESC_F_WRITE,
+            );
+            assert_eq!(
+                run_scattered(&mut block, &mem, &vq),
+                (3 * 1024 + 1, VIRTIO_BLK_S_OK)
+            );
+            assert_scattered(&mem, &[(at, 1536)], &[0x5a; 1536]);
+        }
+    }
+
+    /// The file is shorter than the disk that the guest was told of, and ends in the second piece.
+    #[test]
+    fn test_a_short_read_into_several_pieces() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let pieces = [
+                (SCATTERED_DATA, 4096),
+                (SCATTERED_DATA + 2 * PAGE, 8192),
+                (SCATTERED_DATA + 5 * PAGE, 4096),
+            ];
+            let disk = TempFile::new().unwrap();
+            let contents = vmm_sys_util::rand::rand_bytes(4 * 4096);
+            disk.as_file().write_all(&contents).unwrap();
+            let (mut block, mem) = scattered_block(&disk, engine);
+            disk.as_file().set_len(5000).unwrap();
+            let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+            let header = RequestHeader::new(VIRTIO_BLK_T_IN, 0);
+            set_scattered_request(&vq, header, &pieces, VIRTQ_DESC_F_WRITE);
+            let (_, status) = run_scattered(&mut block, &mem, &vq);
+            assert_eq!(status, VIRTIO_BLK_S_IOERR);
+            assert_scattered(&mem, &pieces, &contents[..5000]);
+        }
+    }
+
+    #[test]
+    fn test_get_device_id_into_several_pieces() {
+        for engine in [FileEngineType::Sync, FileEngineType::Async] {
+            let disk = TempFile::new().unwrap();
+            disk.as_file().set_len(4096).unwrap();
+            let (mut block, mem) = scattered_block(&disk, engine);
+            let image_id = block.disk().image_id;
+            let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+            let pieces = [
+                (SCATTERED_DATA + PAGE - 7, 7),
+                (SCATTERED_DATA + 3 * PAGE, 13),
+            ];
+            let header = RequestHeader::new(VIRTIO_BLK_T_GET_ID, 0);
+            set_scattered_request(&vq, header, &pieces, VIRTQ_DESC_F_WRITE);
+            assert_eq!(
+                run_scattered(&mut block, &mem, &vq),
+                (VIRTIO_BLK_ID_BYTES + 1, VIRTIO_BLK_S_OK)
+            );
+            assert_scattered(&mem, &pieces, &image_id);
         }
     }
 

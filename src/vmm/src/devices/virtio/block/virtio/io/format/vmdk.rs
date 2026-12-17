@@ -17,7 +17,8 @@ use imago::vmdk::Vmdk;
 use imago::{Storage, StorageOpenOptions};
 use vm_memory::{GuestMemoryBackend, GuestMemoryError};
 
-use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
+use crate::devices::virtio::block::virtio::DataPiece;
+use crate::vstate::memory::GuestMemoryMmap;
 
 /// Errors specific to the VMDK IO engine.
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
@@ -193,12 +194,9 @@ impl VmdkFileEngine {
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: &[DataPiece],
         count: u32,
     ) -> Result<u32, VmdkIoError> {
-        let slice = mem
-            .get_slice(addr, count as usize)
-            .map_err(VmdkIoError::GuestMemory)?;
         offset.checked_add(u64::from(count)).ok_or_else(|| {
             VmdkIoError::Read(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -206,16 +204,23 @@ impl VmdkFileEngine {
             ))
         })?;
 
-        // Stage reads because imago does not report partial writes on error.
-        for start in (0..slice.len()).step_by(READ_BUFFER_SIZE) {
-            let len = (slice.len() - start).min(READ_BUFFER_SIZE);
-            self.access
-                .read(&mut self.read_buffer[..len], offset + start as u64)
-                .map_err(VmdkIoError::Read)?;
-            slice
-                .subslice(start, len)
-                .map_err(|err| VmdkIoError::GuestMemory(err.into()))?
-                .copy_from(&self.read_buffer[..len]);
+        let mut offset = offset;
+        for piece in data {
+            let slice = mem
+                .get_slice(piece.addr, piece.len as usize)
+                .map_err(VmdkIoError::GuestMemory)?;
+            // Stage reads because imago does not report partial writes on error.
+            for start in (0..slice.len()).step_by(READ_BUFFER_SIZE) {
+                let len = (slice.len() - start).min(READ_BUFFER_SIZE);
+                self.access
+                    .read(&mut self.read_buffer[..len], offset + start as u64)
+                    .map_err(VmdkIoError::Read)?;
+                slice
+                    .subslice(start, len)
+                    .map_err(|err| VmdkIoError::GuestMemory(err.into()))?
+                    .copy_from(&self.read_buffer[..len]);
+            }
+            offset += u64::from(piece.len);
         }
 
         Ok(count)
@@ -225,7 +230,7 @@ impl VmdkFileEngine {
         &self,
         _offset: u64,
         _mem: &GuestMemoryMmap,
-        _addr: GuestAddress,
+        _data: &[DataPiece],
         _count: u32,
     ) -> Result<u32, VmdkIoError> {
         Err(VmdkIoError::WriteNotSupported)
@@ -248,7 +253,7 @@ pub(crate) mod tests {
     use crate::arch::host_page_size;
     use crate::devices::virtio::test_utils::default_mem;
     use crate::test_utils::single_region_mem_dirty_tracking;
-    use crate::vstate::memory::{Bitmap, Bytes, GuestMemoryExtension};
+    use crate::vstate::memory::{Bitmap, Bytes, GuestAddress, GuestMemoryExtension};
 
     /// Creates a VMDK whose extent data starts `extent_offset_sectors` sectors into the
     /// extent file, which is zero-filled up to that point.
@@ -304,15 +309,21 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
         assert_eq!(engine.disk_size(), 1024 * 1024);
 
         let mem = default_mem();
-        engine.read(0, &mem, GuestAddress(0), 512).unwrap();
+        engine
+            .read(0, &mem, &[piece(GuestAddress(0), 512)], 512)
+            .unwrap();
         let mut buf = vec![0u8; 512];
         mem.read_slice(&mut buf, GuestAddress(0)).unwrap();
         assert_eq!(&buf[..28], b"Hello VMDK from Firecracker!");
         assert!(matches!(
-            engine.write(0, &mem, GuestAddress(0), 512),
+            engine.write(0, &mem, &[piece(GuestAddress(0), 512)], 512),
             Err(VmdkIoError::WriteNotSupported)
         ));
         engine.flush().unwrap();
+    }
+
+    fn piece(addr: GuestAddress, len: u32) -> DataPiece {
+        DataPiece { addr, len }
     }
 
     fn assert_guest_write(mem: &GuestMemoryMmap, expected: &[u8], start: usize, len: usize) {
@@ -347,7 +358,10 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
                 .read(
                     0,
                     &mem,
-                    GuestAddress(start as u64),
+                    &[piece(
+                        GuestAddress(start as u64),
+                        u32::try_from(len).unwrap()
+                    )],
                     u32::try_from(len).unwrap()
                 )
                 .unwrap(),
@@ -361,7 +375,7 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
             .read(
                 engine.disk_size() - 512,
                 &mem,
-                GuestAddress(start as u64),
+                &[piece(GuestAddress(start as u64), 1024)],
                 1024,
             )
             .unwrap();
@@ -369,7 +383,9 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
         assert_guest_write(&mem, &expected, start, 1024);
 
         mem.reset_dirty();
-        engine.read(0, &mem, GuestAddress(start as u64), 0).unwrap();
+        engine
+            .read(0, &mem, &[piece(GuestAddress(start as u64), 0)], 0)
+            .unwrap();
         assert_guest_write(&mem, &expected, 0, 0);
     }
 
@@ -386,7 +402,12 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
         mem.reset_dirty();
 
         engine
-            .read(0, &mem, GuestAddress(0), u32::try_from(len).unwrap())
+            .read(
+                0,
+                &mem,
+                &[piece(GuestAddress(0), u32::try_from(len).unwrap())],
+                u32::try_from(len).unwrap(),
+            )
             .unwrap();
         expected[..len].fill(0);
         assert_guest_write(&mem, &expected, 0, len);
@@ -421,7 +442,10 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
                 engine.read(
                     0,
                     &mem,
-                    GuestAddress(start as u64),
+                    &[piece(
+                        GuestAddress(start as u64),
+                        u32::try_from(count).unwrap()
+                    )],
                     u32::try_from(count).unwrap()
                 ),
                 Err(VmdkIoError::Read(_))
@@ -432,7 +456,9 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
             if readable != 0 {
                 assert!(engine.read_buffer[..4096].iter().all(|byte| *byte == 0x5a));
                 mem.reset_dirty();
-                engine.read(0, &mem, GuestAddress(0), 4096).unwrap();
+                engine
+                    .read(0, &mem, &[piece(GuestAddress(0), 4096)], 4096)
+                    .unwrap();
                 expected[..4096].fill(0x5a);
                 assert_guest_write(&mem, &expected, 0, 4096);
             }
@@ -450,12 +476,17 @@ RW {extent_sectors} FLAT "{extent}" {extent_offset_sectors}
         mem.reset_dirty();
 
         assert!(matches!(
-            engine.read(0, &mem, GuestAddress(0), u32::try_from(size + 1).unwrap()),
+            engine.read(
+                0,
+                &mem,
+                &[piece(GuestAddress(0), u32::try_from(size + 1).unwrap())],
+                u32::try_from(size + 1).unwrap()
+            ),
             Err(VmdkIoError::GuestMemory(_))
         ));
         assert_guest_write(&mem, &expected, 0, 0);
         assert!(matches!(
-            engine.read(u64::MAX, &mem, GuestAddress(0), 512),
+            engine.read(u64::MAX, &mem, &[piece(GuestAddress(0), 512)], 512),
             Err(VmdkIoError::Read(_))
         ));
         assert_guest_write(&mem, &expected, 0, 0);

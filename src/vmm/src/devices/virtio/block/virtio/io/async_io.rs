@@ -6,16 +6,17 @@ use std::fs::File;
 use std::os::fd::RawFd;
 use std::os::unix::io::AsRawFd;
 
-use vm_memory::{GuestMemoryBackend, GuestMemoryError};
+use libc::iovec;
+use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::devices::virtio::block::virtio::io::RequestError;
-use crate::devices::virtio::block::virtio::{IO_URING_NUM_ENTRIES, PendingRequest};
+use crate::devices::virtio::block::virtio::io::{RequestError, iovecs, mark_dirty};
+use crate::devices::virtio::block::virtio::{DataPiece, IO_URING_NUM_ENTRIES, PendingRequest};
 use crate::io_uring::operation::{Cqe, OpCode, Operation};
 use crate::io_uring::restriction::Restriction;
 use crate::io_uring::{IoUring, IoUringError};
 use crate::logger::log_dev_preview_warning;
-use crate::vstate::memory::{GuestAddress, GuestMemoryExtension, GuestMemoryMmap};
+use crate::vstate::memory::GuestMemoryMmap;
 
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum AsyncIoError {
@@ -44,26 +45,29 @@ pub struct AsyncFileEngine {
 
 #[derive(Debug)]
 pub struct WrappedRequest {
-    addr: Option<GuestAddress>,
+    // The memory that a read fills, to be marked dirty when it completes.
+    read_into: Vec<DataPiece>,
+    // The buffers of a readv or writev. The kernel reads the array when it takes the operation from
+    // the ring, so it lives here until the operation completes.
+    iovecs: Vec<iovec>,
     req: PendingRequest,
 }
 
+// SAFETY: `iovecs` points into guest memory, which every thread may access. Only the kernel reads
+// it.
+unsafe impl Send for WrappedRequest {}
+
 impl WrappedRequest {
     fn new(req: PendingRequest) -> Self {
-        WrappedRequest { addr: None, req }
-    }
-
-    fn new_with_dirty_tracking(addr: GuestAddress, req: PendingRequest) -> Self {
         WrappedRequest {
-            addr: Some(addr),
+            read_into: Vec::new(),
+            iovecs: Vec::new(),
             req,
         }
     }
 
     fn mark_dirty_mem_and_unwrap(self, mem: &GuestMemoryMmap, count: u32) -> PendingRequest {
-        if let Some(addr) = self.addr {
-            mem.mark_dirty(addr, count as usize)
-        }
+        mark_dirty(mem, &self.read_into, count as usize);
 
         self.req
     }
@@ -83,6 +87,8 @@ impl AsyncFileEngine {
                 // Allowlist of opcodes.
                 Restriction::AllowOpCode(OpCode::Read),
                 Restriction::AllowOpCode(OpCode::Write),
+                Restriction::AllowOpCode(OpCode::Readv),
+                Restriction::AllowOpCode(OpCode::Writev),
                 Restriction::AllowOpCode(OpCode::Fsync),
             ],
             Some(completion_fd),
@@ -124,12 +130,12 @@ impl AsyncFileEngine {
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: Vec<DataPiece>,
         count: u32,
         req: PendingRequest,
     ) -> Result<(), RequestError<AsyncIoError>> {
-        let buf = match mem.get_slice(addr, count as usize) {
-            Ok(slice) => slice.ptr_guard_mut().as_ptr(),
+        let iovecs = match iovecs(mem, &data).collect::<Result<Vec<_>, _>>() {
+            Ok(iovecs) => iovecs,
             Err(err) => {
                 return Err(RequestError {
                     req,
@@ -137,33 +143,35 @@ impl AsyncFileEngine {
                 });
             }
         };
+        let wrapped_user_data = WrappedRequest {
+            read_into: data,
+            iovecs,
+            req,
+        };
 
-        let wrapped_user_data = WrappedRequest::new_with_dirty_tracking(addr, req);
-
-        self.ring
-            .push(Operation::read(
+        let op = match wrapped_user_data.iovecs[..] {
+            [iov] => Operation::read(0, iov.iov_base as usize, count, offset, wrapped_user_data),
+            ref iovecs => Operation::readv(
                 0,
-                buf as usize,
-                count,
+                iovecs.as_ptr() as usize,
+                u32::try_from(iovecs.len()).unwrap(),
                 offset,
                 wrapped_user_data,
-            ))
-            .map_err(|(io_uring_error, data)| RequestError {
-                req: data.req,
-                error: AsyncIoError::IoUring(io_uring_error),
-            })
+            ),
+        };
+        self.push(op)
     }
 
     pub fn push_write(
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: &[DataPiece],
         count: u32,
         req: PendingRequest,
     ) -> Result<(), RequestError<AsyncIoError>> {
-        let buf = match mem.get_slice(addr, count as usize) {
-            Ok(slice) => slice.ptr_guard_mut().as_ptr(),
+        let iovecs = match iovecs(mem, data).collect::<Result<Vec<_>, _>>() {
+            Ok(iovecs) => iovecs,
             Err(err) => {
                 return Err(RequestError {
                     req,
@@ -171,17 +179,27 @@ impl AsyncFileEngine {
                 });
             }
         };
+        let wrapped_user_data = WrappedRequest {
+            iovecs,
+            ..WrappedRequest::new(req)
+        };
 
-        let wrapped_user_data = WrappedRequest::new(req);
-
-        self.ring
-            .push(Operation::write(
+        let op = match wrapped_user_data.iovecs[..] {
+            [iov] => Operation::write(0, iov.iov_base as usize, count, offset, wrapped_user_data),
+            ref iovecs => Operation::writev(
                 0,
-                buf as usize,
-                count,
+                iovecs.as_ptr() as usize,
+                u32::try_from(iovecs.len()).unwrap(),
                 offset,
                 wrapped_user_data,
-            ))
+            ),
+        };
+        self.push(op)
+    }
+
+    fn push(&mut self, op: Operation<WrappedRequest>) -> Result<(), RequestError<AsyncIoError>> {
+        self.ring
+            .push(op)
             .map_err(|(io_uring_error, data)| RequestError {
                 req: data.req,
                 error: AsyncIoError::IoUring(io_uring_error),
@@ -191,12 +209,7 @@ impl AsyncFileEngine {
     pub fn push_flush(&mut self, req: PendingRequest) -> Result<(), RequestError<AsyncIoError>> {
         let wrapped_user_data = WrappedRequest::new(req);
 
-        self.ring
-            .push(Operation::fsync(0, wrapped_user_data))
-            .map_err(|(io_uring_error, data)| RequestError {
-                req: data.req,
-                error: AsyncIoError::IoUring(io_uring_error),
-            })
+        self.push(Operation::fsync(0, wrapped_user_data))
     }
 
     pub fn discard(&mut self, _range: (u64, u32)) -> Result<u32, AsyncIoError> {

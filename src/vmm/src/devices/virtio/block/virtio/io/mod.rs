@@ -8,12 +8,42 @@ pub mod sync_io;
 use std::fmt::Debug;
 use std::fs::File;
 
+use libc::iovec;
+use vm_memory::{GuestMemoryBackend, GuestMemoryError};
+
 pub use self::async_io::{AsyncFileEngine, AsyncIoError};
 pub use self::format::{DiskImageFormat, VmdkFileEngine, VmdkIoError};
 pub use self::sync_io::{SyncFileEngine, SyncIoError};
-use crate::devices::virtio::block::virtio::PendingRequest;
 use crate::devices::virtio::block::virtio::device::FileEngineType;
-use crate::vstate::memory::{GuestAddress, GuestMemoryMmap};
+use crate::devices::virtio::block::virtio::{DataPiece, PendingRequest};
+use crate::vstate::memory::{GuestMemoryExtension, GuestMemoryMmap};
+
+/// The host memory behind the pieces of `data`, checked to lie in guest memory.
+fn iovecs<'a>(
+    mem: &'a GuestMemoryMmap,
+    data: &'a [DataPiece],
+) -> impl Iterator<Item = Result<iovec, GuestMemoryError>> + 'a {
+    data.iter().map(|piece| {
+        let slice = mem.get_slice(piece.addr, piece.len as usize)?;
+        Ok(iovec {
+            iov_base: slice.ptr_guard_mut().as_ptr().cast(),
+            iov_len: slice.len(),
+        })
+    })
+}
+
+/// Marks the first `count` bytes of `data` dirty.
+fn mark_dirty(mem: &GuestMemoryMmap, data: &[DataPiece], count: usize) {
+    let mut left = count;
+    for piece in data {
+        if left == 0 {
+            break;
+        }
+        let len = left.min(piece.len as usize);
+        mem.mark_dirty(piece.addr, len);
+        left -= len;
+    }
+}
 
 #[derive(Debug)]
 pub struct RequestOk {
@@ -102,30 +132,32 @@ impl FileEngine {
         }
     }
 
+    /// Reads the `count` bytes of the disk at `offset` into the pieces of `data`, whose
+    /// lengths add up to `count`, in their order.
     pub fn read(
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: Vec<DataPiece>,
         count: u32,
         req: PendingRequest,
     ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
         match self {
-            FileEngine::Async(engine) => match engine.push_read(offset, mem, addr, count, req) {
+            FileEngine::Async(engine) => match engine.push_read(offset, mem, data, count, req) {
                 Ok(_) => Ok(FileEngineOk::Submitted),
                 Err(err) => Err(RequestError {
                     req: err.req,
                     error: BlockIoError::Async(err.error),
                 }),
             },
-            FileEngine::Sync(engine) => match engine.read(offset, mem, addr, count) {
+            FileEngine::Sync(engine) => match engine.read(offset, mem, &data, count) {
                 Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
                 Err(err) => Err(RequestError {
                     req,
                     error: BlockIoError::Sync(err),
                 }),
             },
-            FileEngine::Vmdk(engine) => match engine.read(offset, mem, addr, count) {
+            FileEngine::Vmdk(engine) => match engine.read(offset, mem, &data, count) {
                 Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
                 Err(err) => Err(RequestError {
                     req,
@@ -135,30 +167,32 @@ impl FileEngine {
         }
     }
 
+    /// Writes the `count` bytes of the disk at `offset` from the pieces of `data`, whose
+    /// lengths add up to `count`, in their order.
     pub fn write(
         &mut self,
         offset: u64,
         mem: &GuestMemoryMmap,
-        addr: GuestAddress,
+        data: &[DataPiece],
         count: u32,
         req: PendingRequest,
     ) -> Result<FileEngineOk, RequestError<BlockIoError>> {
         match self {
-            FileEngine::Async(engine) => match engine.push_write(offset, mem, addr, count, req) {
+            FileEngine::Async(engine) => match engine.push_write(offset, mem, data, count, req) {
                 Ok(_) => Ok(FileEngineOk::Submitted),
                 Err(err) => Err(RequestError {
                     req: err.req,
                     error: BlockIoError::Async(err.error),
                 }),
             },
-            FileEngine::Sync(engine) => match engine.write(offset, mem, addr, count) {
+            FileEngine::Sync(engine) => match engine.write(offset, mem, data, count) {
                 Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
                 Err(err) => Err(RequestError {
                     req,
                     error: BlockIoError::Sync(err),
                 }),
             },
-            FileEngine::Vmdk(engine) => match engine.write(offset, mem, addr, count) {
+            FileEngine::Vmdk(engine) => match engine.write(offset, mem, data, count) {
                 Ok(count) => Ok(FileEngineOk::Executed(RequestOk { req, count })),
                 Err(err) => Err(RequestError {
                     req,
@@ -248,7 +282,7 @@ pub mod tests {
     #![allow(clippy::undocumented_unsafe_blocks)]
     use std::os::unix::ffi::OsStrExt;
 
-    use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
+    use vm_memory::GuestMemoryRegion;
     use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
@@ -257,7 +291,7 @@ pub mod tests {
     use crate::utils::u64_to_usize;
     use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::memory;
-    use crate::vstate::memory::{Bitmap, Bytes, GuestRegionMmapExt};
+    use crate::vstate::memory::{Bitmap, Bytes, GuestAddress, GuestRegionMmapExt};
 
     const FILE_LEN: u32 = 1024;
     // 2 pages of memory should be enough to test read/write ops and also dirty tracking.
@@ -289,6 +323,10 @@ pub mod tests {
             engine.drain(false).unwrap();
             assert_eq!(engine.pop(mem).unwrap().unwrap().result().unwrap(), count);
         }
+    }
+
+    fn piece(addr: GuestAddress, len: u32) -> Vec<DataPiece> {
+        vec![DataPiece { addr, len }]
     }
 
     fn create_mem() -> GuestMemoryMmap {
@@ -332,13 +370,25 @@ pub mod tests {
         let addr = GuestAddress(MEM_LEN as u64 - u64::from(partial_len));
         mem.write(&data, addr).unwrap();
         assert_sync_execution!(
-            engine.write(0, &mem, addr, partial_len, PendingRequest::default()),
+            engine.write(
+                0,
+                &mem,
+                &piece(addr, partial_len),
+                partial_len,
+                PendingRequest::default()
+            ),
             partial_len
         );
         // Partial read
         let mem = create_mem();
         assert_sync_execution!(
-            engine.read(0, &mem, addr, partial_len, PendingRequest::default()),
+            engine.read(
+                0,
+                &mem,
+                piece(addr, partial_len),
+                partial_len,
+                PendingRequest::default()
+            ),
             partial_len
         );
         // Check data
@@ -352,13 +402,25 @@ pub mod tests {
         let addr = GuestAddress(0);
         mem.write(&data, addr).unwrap();
         assert_sync_execution!(
-            engine.write(offset, &mem, addr, partial_len, PendingRequest::default()),
+            engine.write(
+                offset,
+                &mem,
+                &piece(addr, partial_len),
+                partial_len,
+                PendingRequest::default()
+            ),
             partial_len
         );
         // Offset read
         let mem = create_mem();
         assert_sync_execution!(
-            engine.read(offset, &mem, addr, partial_len, PendingRequest::default()),
+            engine.read(
+                offset,
+                &mem,
+                piece(addr, partial_len),
+                partial_len,
+                PendingRequest::default()
+            ),
             partial_len
         );
         // Check data
@@ -372,7 +434,7 @@ pub mod tests {
             engine.write(
                 0,
                 &mem,
-                GuestAddress(0),
+                &piece(GuestAddress(0), FILE_LEN),
                 FILE_LEN,
                 PendingRequest::default()
             ),
@@ -384,7 +446,7 @@ pub mod tests {
             engine.read(
                 0,
                 &mem,
-                GuestAddress(0),
+                piece(GuestAddress(0), FILE_LEN),
                 FILE_LEN,
                 PendingRequest::default()
             ),
@@ -420,7 +482,7 @@ pub mod tests {
             engine.write(
                 0,
                 &mem,
-                GuestAddress(0),
+                &piece(GuestAddress(0), FILE_LEN),
                 FILE_LEN,
                 PendingRequest::default()
             ),
@@ -431,7 +493,13 @@ pub mod tests {
         let mem = create_mem();
         let addr = GuestAddress(4096);
         assert_sync_execution!(
-            engine.read(0, &mem, addr, FILE_LEN, PendingRequest::default()),
+            engine.read(
+                0,
+                &mem,
+                piece(addr, FILE_LEN),
+                FILE_LEN,
+                PendingRequest::default()
+            ),
             FILE_LEN
         );
         check_clean_mem(&mem, GuestAddress(0), 4096);
@@ -444,7 +512,7 @@ pub mod tests {
         match engine.read(
             0,
             &mem,
-            GuestAddress(0),
+            piece(GuestAddress(0), too_long),
             too_long,
             PendingRequest::default(),
         ) {
@@ -467,7 +535,7 @@ pub mod tests {
         match engine.read(
             0,
             &mem,
-            GuestAddress(0),
+            piece(GuestAddress(0), 2 * 4096),
             2 * 4096,
             PendingRequest::default(),
         ) {
@@ -499,11 +567,23 @@ pub mod tests {
         let partial_len = 50;
         let addr = GuestAddress(0);
         mem.write(&data, addr).unwrap();
-        assert_queued!(engine.write(offset, &mem, addr, partial_len, PendingRequest::default()));
+        assert_queued!(engine.write(
+            offset,
+            &mem,
+            &piece(addr, partial_len),
+            partial_len,
+            PendingRequest::default()
+        ));
         assert_async_execution(&mem, &mut engine, partial_len);
         // Offset read
         let mem = create_mem();
-        assert_queued!(engine.read(offset, &mem, addr, partial_len, PendingRequest::default()));
+        assert_queued!(engine.read(
+            offset,
+            &mem,
+            piece(addr, partial_len),
+            partial_len,
+            PendingRequest::default()
+        ));
         assert_async_execution(&mem, &mut engine, partial_len);
         // Check data
         let mut buf = vec![0u8; partial_len as usize];
@@ -515,12 +595,24 @@ pub mod tests {
 
         // Full write
         mem.write(&data, GuestAddress(0)).unwrap();
-        assert_queued!(engine.write(0, &mem, addr, FILE_LEN, PendingRequest::default()));
+        assert_queued!(engine.write(
+            0,
+            &mem,
+            &piece(addr, FILE_LEN),
+            FILE_LEN,
+            PendingRequest::default()
+        ));
         assert_async_execution(&mem, &mut engine, FILE_LEN);
 
         // Full read
         let mem = create_mem();
-        assert_queued!(engine.read(0, &mem, addr, FILE_LEN, PendingRequest::default()));
+        assert_queued!(engine.read(
+            0,
+            &mem,
+            piece(addr, FILE_LEN),
+            FILE_LEN,
+            PendingRequest::default()
+        ));
         assert_async_execution(&mem, &mut engine, FILE_LEN);
         // Check data
         let mut buf = vec![0u8; FILE_LEN as usize];
@@ -545,7 +637,13 @@ pub mod tests {
         let mem = create_mem();
 
         assert_sync_execution!(
-            engine.read(0, &mem, GuestAddress(0), 512, PendingRequest::default()),
+            engine.read(
+                0,
+                &mem,
+                piece(GuestAddress(0), 512),
+                512,
+                PendingRequest::default()
+            ),
             512
         );
         assert!(matches!(
@@ -553,7 +651,7 @@ pub mod tests {
                 .read(
                     0,
                     &mem,
-                    GuestAddress(MEM_LEN as u64),
+                    piece(GuestAddress(MEM_LEN as u64), 512),
                     512,
                     PendingRequest::default()
                 )
@@ -563,7 +661,13 @@ pub mod tests {
         ));
         assert!(matches!(
             engine
-                .write(0, &mem, GuestAddress(0), 512, PendingRequest::default())
+                .write(
+                    0,
+                    &mem,
+                    &piece(GuestAddress(0), 512),
+                    512,
+                    PendingRequest::default()
+                )
                 .unwrap_err()
                 .error,
             BlockIoError::Vmdk(VmdkIoError::WriteNotSupported)

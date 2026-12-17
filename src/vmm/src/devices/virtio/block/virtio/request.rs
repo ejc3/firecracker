@@ -18,7 +18,7 @@ pub use crate::devices::virtio::generated::virtio_blk::{
     VIRTIO_BLK_T_DISCARD, VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_GET_ID, VIRTIO_BLK_T_IN,
     VIRTIO_BLK_T_OUT,
 };
-use crate::devices::virtio::queue::DescriptorChain;
+use crate::devices::virtio::queue::{DescriptorChain, VIRTQ_DESC_F_NEXT};
 use crate::logger::{IncMetric, error};
 use crate::rate_limiter::{RateLimiter, TokenType};
 use crate::vstate::memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
@@ -256,13 +256,36 @@ impl RequestHeader {
     }
 }
 
+/// A contiguous range of guest memory that holds part of a request's data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DataPiece {
+    pub addr: GuestAddress,
+    pub len: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Request {
     pub r#type: RequestType,
+    /// The length of all of `data`; for a discard, the length of the discarded range.
     pub data_len: u32,
     pub status_addr: GuestAddress,
     sector: u64,
-    data_addr: GuestAddress,
+    /// The memory that is read or written, in the order of the bytes on the disk.
+    data: Vec<DataPiece>,
+}
+
+/// Writes `buf` to the start of `pieces`, which hold at least as many bytes.
+fn write_to_pieces(
+    mem: &GuestMemoryMmap,
+    mut buf: &[u8],
+    pieces: &[DataPiece],
+) -> Result<(), GuestMemoryError> {
+    for piece in pieces {
+        let (part, rest) = buf.split_at(buf.len().min(piece.len as usize));
+        mem.write_slice(part, piece.addr)?;
+        buf = rest;
+    }
+    Ok(())
 }
 
 impl Request {
@@ -280,26 +303,18 @@ impl Request {
         let mut req = Request {
             r#type: RequestType::from(request_header.request_type),
             sector: request_header.sector,
-            data_addr: GuestAddress(0),
+            data: Vec::new(),
             data_len: 0,
             status_addr: GuestAddress(0),
         };
 
-        let data_desc;
-        let status_desc;
-        let desc = avail_desc
+        // The last descriptor is the status, and those between it and the header are the data.
+        let mut desc = avail_desc
             .next_descriptor()
             .ok_or(VirtioBlockError::DescriptorChainTooShort)?;
-
-        if !desc.has_next() {
-            status_desc = desc;
-            // Only flush requests are allowed to skip the data descriptor.
-            if req.r#type != RequestType::Flush {
-                return Err(VirtioBlockError::DescriptorChainTooShort);
-            }
-        } else {
-            data_desc = desc;
-            status_desc = data_desc
+        while desc.has_next() {
+            let data_desc = desc;
+            desc = data_desc
                 .next_descriptor()
                 .ok_or(VirtioBlockError::DescriptorChainTooShort)?;
 
@@ -315,8 +330,24 @@ impl Request {
                 return Err(VirtioBlockError::UnexpectedReadOnlyDescriptor);
             }
 
-            req.data_addr = data_desc.addr;
-            req.data_len = data_desc.len;
+            req.data_len = req
+                .data_len
+                .checked_add(data_desc.len)
+                .ok_or(VirtioBlockError::InvalidDataLength)?;
+            req.data.push(DataPiece {
+                addr: data_desc.addr,
+                len: data_desc.len,
+            });
+        }
+        let status_desc = desc;
+        // `has_next` is also false after as many descriptors as the queue has, so there are never
+        // more than `BLOCK_SEG_MAX` pieces. A chain that goes on there visits a descriptor twice.
+        if status_desc.flags & VIRTQ_DESC_F_NEXT != 0 {
+            return Err(VirtioBlockError::DescriptorChainTooLong);
+        }
+        // Only flush requests are allowed to skip the data descriptor.
+        if req.data.is_empty() && req.r#type != RequestType::Flush {
+            return Err(VirtioBlockError::DescriptorChainTooShort);
         }
 
         // check request validity
@@ -363,13 +394,19 @@ impl Request {
         mem: &GuestMemoryMmap,
         num_disk_sectors: u64,
     ) -> Result<(), VirtioBlockError> {
-        if self.data_len != DISCARD_RANGE_SIZE {
+        // One range, which is the most that `max_discard_seg` offers, in one piece.
+        let [
+            DataPiece {
+                addr,
+                len: DISCARD_RANGE_SIZE,
+            },
+        ] = self.data[..]
+        else {
             return Err(VirtioBlockError::InvalidDataLength);
-        }
+        };
 
-        let range: DiscardWriteZeroes = mem
-            .read_obj(self.data_addr)
-            .map_err(VirtioBlockError::GuestMemory)?;
+        let range: DiscardWriteZeroes =
+            mem.read_obj(addr).map_err(VirtioBlockError::GuestMemory)?;
 
         if range.num_sectors == 0 || range.num_sectors > MAX_DISCARD_SECTORS || range.flags != 0 {
             return Err(VirtioBlockError::InvalidDataLength);
@@ -445,12 +482,12 @@ impl Request {
             RequestType::In => {
                 let _metric = block_metrics.read_agg.record_latency_metrics();
                 disk.file_engine
-                    .read(self.offset(), mem, self.data_addr, self.data_len, pending)
+                    .read(self.offset(), mem, self.data, self.data_len, pending)
             }
             RequestType::Out => {
                 let _metric = block_metrics.write_agg.record_latency_metrics();
                 disk.file_engine
-                    .write(self.offset(), mem, self.data_addr, self.data_len, pending)
+                    .write(self.offset(), mem, &self.data, self.data_len, pending)
             }
             RequestType::Discard => {
                 if !discard_supported {
@@ -466,8 +503,7 @@ impl Request {
             }
             RequestType::Flush => disk.file_engine.flush(pending),
             RequestType::GetDeviceID => {
-                let res = mem
-                    .write_slice(&disk.image_id, self.data_addr)
+                let res = write_to_pieces(mem, &disk.image_id, &self.data)
                     .map(|_| VIRTIO_BLK_ID_BYTES)
                     .map_err(IoErr::GetId);
                 return ProcessingResult::Executed(pending.finish(mem, res, block_metrics));
@@ -600,8 +636,10 @@ mod tests {
             }
 
             if check_data && request.r#type != RequestType::Discard {
-                assert_eq!(request.data_addr.raw_value(), self.data_desc.addr.get());
-                assert_eq!(request.data_len, self.data_desc.len.get());
+                let len = self.data_desc.len.get();
+                let addr = GuestAddress(self.data_desc.addr.get());
+                assert_eq!(request.data, [DataPiece { addr, len }]);
+                assert_eq!(request.data_len, len);
             }
 
             assert_eq!(request.status_addr.raw_value(), self.status_desc.addr.get());
@@ -835,6 +873,153 @@ mod tests {
         chain.check_parse(true);
     }
 
+    /// Parses the request that [`set_scattered_request`] makes of the arguments.
+    fn parse_scattered(
+        request_type: u32,
+        sector: u64,
+        pieces: &[(u64, u32)],
+        data_flags: u16,
+    ) -> Result<Request, VirtioBlockError> {
+        let mem = single_region_mem(0x10000);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+        let header = RequestHeader::new(request_type, sector);
+        set_scattered_request(&vq, header, pieces, data_flags);
+        Request::parse(
+            &vq.create_queue().pop().unwrap().unwrap(),
+            &mem,
+            NUM_DISK_SECTORS,
+        )
+    }
+
+    #[test]
+    fn test_parse_several_pieces() {
+        for (request_type, flags) in [(VIRTIO_BLK_T_IN, VIRTQ_DESC_F_WRITE), (VIRTIO_BLK_T_OUT, 0)]
+        {
+            for count in [1, 2, BLOCK_SEG_MAX] {
+                // The pieces lie in memory in the opposite order of the disk.
+                let pieces: Vec<_> = (0..u64::from(count))
+                    .rev()
+                    .map(|i| (0x100_0000 + i * 0x1000, 1024))
+                    .collect();
+                let request = parse_scattered(request_type, 3, &pieces, flags).unwrap();
+                assert_eq!(request.r#type, RequestType::from(request_type));
+                assert_eq!(request.sector, 3);
+                assert_eq!(request.data_len, u32::from(count) * 1024);
+                assert_eq!(request.status_addr, SCATTERED_STATUS_ADDR);
+                let expected: Vec<_> = pieces
+                    .iter()
+                    .map(|&(addr, len)| DataPiece {
+                        addr: GuestAddress(addr),
+                        len,
+                    })
+                    .collect();
+                assert_eq!(request.data, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_several_pieces_checks_their_sum() {
+        let parse_in = |sector, pieces: &[(u64, u32)]| {
+            parse_scattered(VIRTIO_BLK_T_IN, sector, pieces, VIRTQ_DESC_F_WRITE)
+        };
+
+        // Only the sum has to be a multiple of the sector size.
+        let request = parse_in(0, &[(0x6000, 100), (0x7000, 412)]).unwrap();
+        assert_eq!(request.data_len, 512);
+        assert!(matches!(
+            parse_in(0, &[(0x6000, 512), (0x7000, 511)]),
+            Err(VirtioBlockError::InvalidDataLength)
+        ));
+
+        // Each piece ends before the end of the disk, and the last one is past it in the request.
+        parse_in(NUM_DISK_SECTORS - 2, &[(0x6000, 512), (0x7000, 512)]).unwrap();
+        assert!(matches!(
+            parse_in(NUM_DISK_SECTORS - 1, &[(0x6000, 512), (0x7000, 512)]),
+            Err(VirtioBlockError::InvalidOffset)
+        ));
+
+        // A sum that wraps around would be 512.
+        assert!(matches!(
+            parse_in(0, &[(0x6000, u32::MAX - 511), (0x7000, 1024)]),
+            Err(VirtioBlockError::InvalidDataLength)
+        ));
+    }
+
+    #[test]
+    fn test_parse_checks_the_direction_of_every_piece() {
+        let mem = single_region_mem(0x10000);
+        let vq = VirtQueue::new(GuestAddress(0), &mem, BLOCK_QUEUE_SIZE);
+        let pieces = [(0x6000, 512), (0x7000, 512), (0x8000, 512)];
+        let parse = || {
+            Request::parse(
+                &vq.create_queue().pop().unwrap().unwrap(),
+                &mem,
+                NUM_DISK_SECTORS,
+            )
+        };
+        for wrong in 1..=pieces.len() {
+            let header = RequestHeader::new(VIRTIO_BLK_T_IN, 0);
+            set_scattered_request(&vq, header, &pieces, VIRTQ_DESC_F_WRITE);
+            parse().unwrap();
+            vq.dtable[wrong].flags.set(VIRTQ_DESC_F_NEXT);
+            assert!(matches!(
+                parse(),
+                Err(VirtioBlockError::UnexpectedReadOnlyDescriptor)
+            ));
+
+            let header = RequestHeader::new(VIRTIO_BLK_T_OUT, 0);
+            set_scattered_request(&vq, header, &pieces, 0);
+            parse().unwrap();
+            vq.dtable[wrong]
+                .flags
+                .set(VIRTQ_DESC_F_NEXT | VIRTQ_DESC_F_WRITE);
+            assert!(matches!(
+                parse(),
+                Err(VirtioBlockError::UnexpectedWriteOnlyDescriptor)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_parse_refuses_a_chain_with_a_loop() {
+        let mem = single_region_mem(0x10000);
+        for queue_size in [16, BLOCK_QUEUE_SIZE] {
+            let vq = VirtQueue::new(GuestAddress(0), &mem, queue_size);
+            let header = RequestHeader::new(VIRTIO_BLK_T_IN, 0);
+            set_scattered_request(
+                &vq,
+                header,
+                &[(0x6000, 512), (0x7000, 512)],
+                VIRTQ_DESC_F_WRITE,
+            );
+            // The status descriptor goes on with the first piece.
+            vq.dtable[3].set(
+                SCATTERED_STATUS_ADDR.0,
+                512,
+                VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT,
+                1,
+            );
+            assert!(matches!(
+                Request::parse(
+                    &vq.create_queue().pop().unwrap().unwrap(),
+                    &mem,
+                    NUM_DISK_SECTORS
+                ),
+                Err(VirtioBlockError::DescriptorChainTooLong)
+            ));
+        }
+    }
+
+    #[test]
+    fn test_parse_discard_in_several_pieces() {
+        // The range has the right length and is not in one piece.
+        assert!(matches!(
+            parse_scattered(VIRTIO_BLK_T_DISCARD, 0, &[(0x6000, 8), (0x7000, 8)], 0),
+            Err(VirtioBlockError::InvalidDataLength)
+        ));
+    }
+
     use std::convert::TryInto;
 
     /// -------------------------------------
@@ -843,7 +1028,10 @@ mod tests {
     use proptest::prelude::*;
     use proptest::strategy::{Map, Strategy, TupleUnion};
 
-    use crate::devices::virtio::block::virtio::test_utils::RequestDescriptorChain;
+    use crate::devices::virtio::block::virtio::{BLOCK_QUEUE_SIZE, BLOCK_SEG_MAX};
+    use crate::devices::virtio::block::virtio::test_utils::{
+        RequestDescriptorChain, SCATTERED_STATUS_ADDR, set_scattered_request,
+    };
     use crate::test_utils::{multi_region_mem, single_region_mem};
 
     // Implements a "strategy" for producing arbitrary values of RequestType.
@@ -1009,7 +1197,10 @@ mod tests {
             data_len: valid_data_len,
             status_addr,
             sector: sector & (NUM_DISK_SECTORS - sectors_len),
-            data_addr,
+            data: vec![DataPiece {
+                addr: data_addr,
+                len: valid_data_len,
+            }],
         };
         let mut request_header = RequestHeader::new(virtio_request_id, request.sector);
 
@@ -1019,12 +1210,12 @@ mod tests {
 
         // Flush requests have no data desc.
         if request.r#type == RequestType::Flush {
-            request.data_addr = GuestAddress(0);
+            request.data.clear();
             request.data_len = 0;
             chain.header_desc.next.set(2);
         } else {
             chain.data_desc.set(
-                request.data_addr.0,
+                data_addr.0,
                 request.data_len,
                 request_type_flags(request.r#type),
                 2,
@@ -1038,7 +1229,7 @@ mod tests {
                         num_sectors: 1,
                         flags: 0,
                     },
-                    request.data_addr,
+                    data_addr,
                 )
                 .unwrap();
                 request.sector = discard_sector * u64::from(SECTOR_SIZE);
@@ -1138,7 +1329,7 @@ mod tests {
                             num_sectors: 1,
                             flags: 0,
                         },
-                        request.data_addr,
+                        data_addr,
                     )
                     .unwrap();
                     return (Err(VirtioBlockError::InvalidOffset), mem, q);

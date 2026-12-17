@@ -26,7 +26,7 @@ use vmm_sys_util::syscall::SyscallReturnCode;
 use crate::io_uring::generated::io_uring_register_op;
 
 // IO_uring operations that we require to be supported by the host kernel.
-const REQUIRED_OPS: [OpCode; 2] = [OpCode::Read, OpCode::Write];
+const REQUIRED_OPS: [OpCode; 4] = [OpCode::Read, OpCode::Write, OpCode::Readv, OpCode::Writev];
 // Taken from linux/fs/io_uring.c
 const IORING_MAX_FIXED_FILES: usize = 1 << 15;
 

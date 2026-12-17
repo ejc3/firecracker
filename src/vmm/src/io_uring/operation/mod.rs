@@ -27,6 +27,10 @@ pub enum OpCode {
     Read = io_uring_op::IORING_OP_READ as u8,
     /// Write operation.
     Write = io_uring_op::IORING_OP_WRITE as u8,
+    /// Read into several buffers.
+    Readv = io_uring_op::IORING_OP_READV as u8,
+    /// Write from several buffers.
+    Writev = io_uring_op::IORING_OP_WRITEV as u8,
     /// Fsync operation.
     Fsync = io_uring_op::IORING_OP_FSYNC as u8,
 }
@@ -37,6 +41,8 @@ impl From<OpCode> for &'static str {
         match opcode {
             OpCode::Read => "read",
             OpCode::Write => "write",
+            OpCode::Readv => "readv",
+            OpCode::Writev => "writev",
             OpCode::Fsync => "fsync",
         }
     }
@@ -97,6 +103,26 @@ impl<T: Debug> Operation<T> {
             flags: 0,
             offset: Some(offset),
             user_data,
+        }
+    }
+
+    /// Construct a read into the `num_iovecs` buffers of the `iovec` array at `iovecs`.
+    ///
+    /// The array must stay valid until the operation completes.
+    pub fn readv(fd: FixedFd, iovecs: usize, num_iovecs: u32, offset: u64, user_data: T) -> Self {
+        Self {
+            opcode: OpCode::Readv,
+            ..Self::read(fd, iovecs, num_iovecs, offset, user_data)
+        }
+    }
+
+    /// Construct a write from the `num_iovecs` buffers of the `iovec` array at `iovecs`.
+    ///
+    /// The array must stay valid until the operation completes.
+    pub fn writev(fd: FixedFd, iovecs: usize, num_iovecs: u32, offset: u64, user_data: T) -> Self {
+        Self {
+            opcode: OpCode::Writev,
+            ..Self::write(fd, iovecs, num_iovecs, offset, user_data)
         }
     }
 
