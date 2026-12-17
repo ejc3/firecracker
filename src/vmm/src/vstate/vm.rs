@@ -39,9 +39,10 @@ use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
     AbsentPages, CleanGaps, GuestMemoryExtension, GuestMemoryMmap, GuestMemoryRegion,
-    GuestMemoryState, GuestRegionMmap, GuestRegionMmapExt, MemoryError, ZeroPages,
+    GuestMemoryState, GuestRegionMmap, GuestRegionMmapExt, GuestRegionType, MemoryError, ZeroPages,
 };
 use crate::vstate::resources::ResourceAllocator;
+use crate::vstate::save_from_base::save_from_base;
 use crate::vstate::vcpu::{StartThreadedError, VcpuError, VcpuHandle};
 use crate::{DirtyBitmap, Vcpu, mem_size_mib};
 
@@ -754,6 +755,86 @@ impl KvmVm {
         )
     }
 
+    /// Writes all guest memory to the new or empty file at `mem_file_path`, taking the pages that
+    /// are not in memory from the memory file at `base_path`, which guest memory was restored from
+    /// ([`save_from_base`]). A failure leaves the dirty pages marked.
+    pub(crate) fn snapshot_memory_from_base(
+        &self,
+        mem_file_path: &Path,
+        base_path: &Path,
+        sync_snapshot_files: bool,
+    ) -> Result<(), CreateSnapshotError> {
+        use self::CreateSnapshotError::{Memory, MemoryBackingFile};
+
+        let base =
+            File::open(base_path).map_err(|err| MemoryBackingFile("open of the base", err))?;
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(mem_file_path)
+            .map_err(|err| MemoryBackingFile("open", err))?;
+        file.set_len(mem_size_mib(self.guest_memory()) * 1024 * 1024)
+            .map_err(|err| MemoryBackingFile("set_length", err))?;
+
+        let guest_memory = self.guest_memory();
+        let start = std::time::Instant::now();
+        let dirty_bitmap = if self.tracks_dirty_pages() {
+            self.take_dirty_bitmap()?
+        } else {
+            DirtyBitmap::new()
+        };
+        let saved = save_from_base(guest_memory, mem_file_path, &base)
+            .map_err(Memory)
+            .and_then(|saved| {
+                if sync_snapshot_files {
+                    file.sync_all()
+                        .map_err(|err| MemoryBackingFile("sync_all", err))?;
+                }
+                Ok(saved)
+            })
+            .inspect_err(|_| guest_memory.store_dirty_bitmap(&dirty_bitmap))?;
+        crate::logger::info!(
+            "saved guest memory with a base in {} ms: {} MiB from memory, {} MiB from the base, \
+             {} MiB of zeros left out",
+            start.elapsed().as_millis(),
+            saved.from_memory >> 20,
+            saved.from_base >> 20,
+            saved.holes >> 20,
+        );
+        Ok(())
+    }
+
+    /// Why a snapshot of this VM's memory to `mem_file_path` cannot take absent pages from
+    /// `base_path`, or `None`. Nothing is written.
+    pub(crate) fn refuses_base(&self, mem_file_path: &Path, base_path: &Path) -> Option<String> {
+        let size = mem_size_mib(self.guest_memory()) * 1024 * 1024;
+        // A page that is not there holds the base's bytes only in anonymous memory that nothing
+        // has discarded from since the restore. Memory of a file has its own bytes there, and
+        // hotplugged memory can have been unplugged.
+        if self.guest_memory().iter().any(|region| {
+            region.region_type != GuestRegionType::Dram || region.file_offset().is_some()
+        }) {
+            return Some("guest memory is not all anonymous memory of the boot".to_string());
+        }
+        match std::fs::metadata(base_path) {
+            Ok(base) if base.len() == size => {}
+            Ok(base) => {
+                return Some(format!(
+                    "the base holds {} bytes and guest memory {size}",
+                    base.len()
+                ));
+            }
+            Err(err) => return Some(format!("the base cannot be read: {err}")),
+        }
+        match std::fs::metadata(mem_file_path) {
+            Ok(file) if file.len() > 0 => {
+                Some("the memory file is not new and not empty".to_string())
+            }
+            _ => None,
+        }
+    }
+
     /// Writes guest memory to `file` as a snapshot of `snapshot_type`, taking the dirty and the
     /// discarded pages it covers, then flushes it and, if asked, syncs it. If any of that fails,
     /// the pages taken are marked dirty and discarded again. `zero_pages` says what a full
@@ -993,8 +1074,8 @@ fn pagemap_bitmap(
         Ok(file) => file,
         Err(err) => {
             crate::logger::warn!(
-                "Cannot open /proc/self/pagemap ({err}), so a Diff takes every resident page of \
-                 a slot without dirty tracking (mincore)"
+                "Cannot open /proc/self/pagemap ({err}), so a Diff takes every resident page of a \
+                 slot without dirty tracking (mincore)"
             );
             return Ok(None);
         }
@@ -1146,6 +1227,126 @@ pub(crate) mod tests {
         expected[page..2 * page].fill(0x11);
         expected[3 * page..4 * page].fill(0x33);
         assert_eq!(first_difference(&target, &expected), None);
+    }
+
+    /// `size` bytes that differ from page to page, with zeros in the pages `zero` names.
+    fn patterned(size: usize, zero: impl Fn(usize) -> bool) -> Vec<u8> {
+        let page = host_page_size();
+        (0..size)
+            .map(|i| {
+                if zero(i / page) {
+                    0
+                } else {
+                    u8::try_from((i / page * 7 + i % 251) % 256).unwrap() | 1
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_a_save_from_a_base_has_the_guests_pages_over_the_bases() {
+        // Two regions, neither a multiple of what a thread takes at a time. The base has short
+        // and long runs of zeros. The guest wrote every 5th page, a long run, and zeros over a
+        // page that is not zero in the base; the host swapped one written page out if it can.
+        let page = host_page_size();
+        let sizes = [mib_to_bytes(9), mib_to_bytes(3)];
+        let total = sizes[0] + sizes[1];
+        let pages = total / page;
+        let base_bytes = patterned(total, |p| p % 11 == 3 || (900..1100).contains(&p));
+        for tracked in [false, true] {
+            let mut vm = setup_vm();
+            vm.register_dram_memory_regions(
+                anonymous(
+                    &[
+                        (GuestAddress(0), sizes[0]),
+                        (GuestAddress(1 << 30), sizes[1]),
+                    ],
+                    tracked,
+                    HugePageConfig::None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+            let mem = vm.guest_memory();
+            let at = |p: usize| match p * page {
+                offset if offset < sizes[0] => GuestAddress(offset as u64),
+                offset => GuestAddress((1 << 30) + (offset - sizes[0]) as u64),
+            };
+            let wrote = |p: usize| p.is_multiple_of(5) || (300..400).contains(&p) || p == pages - 1;
+            let mut expected = base_bytes.clone();
+            for p in (0..pages).filter(|p| wrote(*p)) {
+                let bytes = vec![
+                    if p == 5 {
+                        0
+                    } else {
+                        u8::try_from(p % 200).unwrap() + 7
+                    };
+                    page
+                ];
+                mem.write_slice(&bytes, at(p)).unwrap();
+                expected[p * page..(p + 1) * page].copy_from_slice(&bytes);
+            }
+            assert_ne!(base_bytes[5 * page], 0);
+            swap_out(mem.get_host_address(at(10)).unwrap());
+
+            let dir = TempDir::new().unwrap();
+            let base = dir.as_path().join("base");
+            std::fs::write(&base, &base_bytes).unwrap();
+            let target = dir.as_path().join("memory");
+            assert_eq!(vm.refuses_base(&target, &base), None);
+            vm.snapshot_memory_from_base(&target, &base, true).unwrap();
+            assert_eq!(first_difference(&target, &expected), None);
+            // The long run of zeros is a hole, bar the pages the guest wrote in it.
+            assert!(std::fs::metadata(&target).unwrap().len() == total as u64);
+            // The save made no page of guest memory that was not there.
+            for region in mem.iter() {
+                let len = region.size();
+                let there = mincore_bitmap(region.as_ptr(), len).unwrap();
+                let first = if region.start_addr() == GuestAddress(0) {
+                    0
+                } else {
+                    sizes[0] / page
+                };
+                for p in (0..len / page).filter(|p| !wrote(first + p)) {
+                    assert_eq!(there[p / 64] >> (p % 64) & 1, 0, "page {}", first + p);
+                }
+            }
+            if tracked {
+                // The next Diff starts from this snapshot.
+                mem.write_slice(&[9; 8], at(1)).unwrap();
+                let bits = vm.take_dirty_bitmap().unwrap();
+                assert_eq!(
+                    bits.iter().flatten().map(|w| w.count_ones()).sum::<u32>(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_a_failed_save_from_a_base_keeps_the_dirty_pages() {
+        let size = mib_to_bytes(1);
+        let mut vm = setup_vm();
+        vm.register_dram_memory_regions(
+            anonymous(&[(GuestAddress(0), size)], true, HugePageConfig::None).unwrap(),
+        )
+        .unwrap();
+        vm.guest_memory()
+            .write_slice(&[1; 8], GuestAddress(0))
+            .unwrap();
+        let dir = TempDir::new().unwrap();
+        let base = dir.as_path().join("base");
+        // Shorter than guest memory, so reading it fails in the middle.
+        std::fs::write(&base, vec![1; size / 2]).unwrap();
+        let result = vm.snapshot_memory_from_base(&dir.as_path().join("memory"), &base, false);
+        assert!(
+            matches!(
+                result,
+                Err(CreateSnapshotError::Memory(MemoryError::ReadBase(_)))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(vm.take_dirty_bitmap().unwrap()[0][0], 1);
     }
 
     #[test]
@@ -2209,7 +2410,8 @@ pub(crate) mod tests {
             vector_ctl: 0x0, // un-masked
             ..configs[1].clone()
         };
-        // `update` and `register` will update the in-memory GSI config of its route (and only its route)
+        // `update` and `register` will update the in-memory GSI config of its route (and only its
+        // route)
         msix_group.update(0, &unmasked0, pci_sbdf).unwrap();
         msix_group.register(1, &unmasked1, pci_sbdf).unwrap();
         for i in 0..4 {

@@ -310,6 +310,24 @@ Details about the required and optional fields can be found in the
 - The separate block device file components of the snapshot have to be handled
   by the user.
 
+#### Creating a full snapshot of a microVM restored through userfaultfd
+
+A full snapshot reads all of guest memory. After a restore through userfaultfd
+every page the guest has not touched is then a fault that the page fault handler
+answers, one at a time, while the microVM is paused. The optional
+`base_mem_file_path` field names the memory file the microVM was restored from.
+Pages that are not in memory are then read from that file, and the pages that
+are, or that the host swapped out, from guest memory. The new file is complete
+and does not need the base afterwards. It is written in file order by several
+threads, with `O_DIRECT` where the filesystem has it.
+
+The request is refused before anything is written unless `snapshot_type` is
+`Full`, `mem_file_path` is new or empty, the base has the size of guest memory,
+guest memory is anonymous memory configured before the boot, and the microVM has
+no balloon device: a page the guest gave back is not in memory either, and reads
+as zeros. Firecracker cannot check that the file is the right one. A wrong base
+gives a snapshot with wrong memory.
+
 #### Creating diff snapshots
 
 For creating a diff snapshot, you should use the same API command, but with
