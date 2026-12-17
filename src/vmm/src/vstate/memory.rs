@@ -51,10 +51,19 @@ const HUGETLB_FLAG_MASK: libc::c_int = libc::MAP_HUGETLB | (0x3F << libc::MAP_HU
 /// covers whole granules. It is not `host_page_size()`, which is larger on some arm64 hosts.
 pub const HOLE_GRANULE: usize = 4096;
 
+/// The shortest run of zero bytes that a Full dump into an empty file leaves as a hole. A shorter
+/// one between two runs of data is written with them.
+///
+/// Each hole ends an extent, and a filesystem allocates and records every extent on its own. A 96
+/// GiB guest with 60 GB of data in 1.6 million runs, the pattern of a web server's memory, took 434
+/// to 528 s to save to btrfs with a hole for every zero page. With this limit it took 46 to 49 s,
+/// and the file held 78 GB.
+pub const MIN_HOLE: usize = 64 * 1024;
+
 /// How much guest memory a Full dump into an empty file pages in and scans at a time. A run of
 /// non-zero pages is written where the scan ends it or at the end of its chunk, so the chunk
 /// bounds the size of each write and the time between populating a chunk and writing it.
-const DUMP_CHUNK: usize = mib_to_bytes(2);
+pub(super) const DUMP_CHUNK: usize = mib_to_bytes(2);
 
 /// The most host pages in a [`DUMP_CHUNK`]: a host page is at least 4 KiB.
 const DUMP_CHUNK_PAGES: usize = DUMP_CHUNK / 4096;
@@ -85,7 +94,8 @@ const PAGEMAP_PRESENT_OR_SWAPPED: u64 = 0b11 << 62;
 pub enum ZeroPages {
     /// Write it like any other page.
     Write,
-    /// Seek over it and leave a hole. Correct only when the file holds no data under the page,
+    /// Seek over a run of at least [`MIN_HOLE`] bytes of them and leave a hole, and write a shorter
+    /// run between two runs of data. Correct only when the file holds no data under the page,
     /// because a page that is skipped keeps whatever the file held there before.
     Hole(AbsentPages),
 }
@@ -197,46 +207,49 @@ fn populate_read<B: BitmapSlice>(slice: &VolatileSlice<'_, B>) -> Result<bool, M
 }
 
 /// Dumps `run`, at most [`DUMP_CHUNK`] bytes of a slot, onto the writer: pages it in with
-/// [`populate_read`], writes each run of its pages of [`HOLE_GRANULE`] bytes that are not all
-/// zero, and adds the zero pages to `skip_size`, the bytes to seek over before the next write.
+/// [`populate_read`] and writes each run of its pages of [`HOLE_GRANULE`] bytes that are not all
+/// zero, together with the zero pages of any gap shorter than [`MIN_HOLE`]. `zero_len` is the
+/// number of zero bytes between the writer's position and `run`, and on return those between the
+/// writer's position and the end of `run`.
 /// Where MADV_POPULATE_READ returns EINVAL the run is written in full, as [`ZeroPages::Write`]
 /// does, so that write(2) reports a page that cannot be read.
 fn dump_nonzero_run<T: WriteVolatile + std::io::Seek, B: BitmapSlice>(
     writer: &mut T,
     run: &VolatileSlice<'_, B>,
-    skip_size: &mut usize,
+    zero_len: &mut usize,
+    scratch: &mut DumpScratch,
 ) -> Result<(), MemoryError> {
     let scan = populate_read(run)?;
-    // The pending run of non-zero pages, as an offset and a length inside `run`.
-    let mut write_start = 0;
-    let mut write_size = 0;
+    // The part of `run` that is to be written next. It ends with a page that is not zero.
+    let mut pending = 0..0;
 
     for offset in (0..run.len()).step_by(HOLE_GRANULE) {
         let page = run.subslice(offset, HOLE_GRANULE.min(run.len() - offset))?;
         if scan && is_zero(&page) {
-            // We are at the end of a run of non-zero pages.
-            if write_size > 0 {
-                write_memory(writer, &run.subslice(write_start, write_size)?)?;
-                write_size = 0;
-            }
-            *skip_size += page.len();
-        } else {
-            // We are at the end of a run of zero pages.
-            if *skip_size > 0 {
-                seek_forward(writer, *skip_size)?;
-                *skip_size = 0;
-            }
-            if write_size == 0 {
-                write_start = offset;
-            }
-            write_size += page.len();
+            *zero_len += page.len();
+            continue;
         }
+        if pending.is_empty() {
+            // The zero bytes lie before `run` in part, where they may not be read.
+            if *zero_len >= MIN_HOLE {
+                seek_forward(writer, *zero_len)?;
+            } else {
+                scratch.write_zeros(writer, *zero_len)?;
+            }
+            pending.start = offset;
+        } else if *zero_len >= MIN_HOLE {
+            write_memory(writer, &run.subslice(pending.start, pending.len())?)?;
+            seek_forward(writer, *zero_len)?;
+            pending.start = offset;
+        }
+        *zero_len = 0;
+        pending.end = offset + page.len();
     }
 
-    // Write the last run before the caller populates more memory, so no write covers more than
+    // Write the last part before the caller populates more memory, so no write covers more than
     // one chunk.
-    if write_size > 0 {
-        write_memory(writer, &run.subslice(write_start, write_size)?)?;
+    if !pending.is_empty() {
+        write_memory(writer, &run.subslice(pending.start, pending.len())?)?;
     }
     Ok(())
 }
@@ -292,7 +305,7 @@ fn with_entries(pagemap: &[u64], resident: &[u8]) -> u64 {
 
 /// State that one dump shares across the slots it writes.
 #[derive(Debug, Default)]
-struct DumpScratch {
+pub(super) struct DumpScratch {
     /// The zeros the dump writes from, allocated on first use.
     zeros: Vec<u8>,
     /// /proc/self/pagemap: `None` until first use, then the open file, or `None` when it cannot
@@ -312,7 +325,7 @@ impl DumpScratch {
         }
         while len > 0 {
             let chunk = len.min(self.zeros.len());
-            writer.write_all_volatile(&VolatileSlice::from(&mut self.zeros[..chunk]))?;
+            write_memory(writer, &VolatileSlice::from(&mut self.zeros[..chunk]))?;
             len -= chunk;
         }
         Ok(())
@@ -324,7 +337,7 @@ impl DumpScratch {
     /// /proc/self/pagemap is read with lseek(2) and read(2), which Firecracker's seccomp filters
     /// allow on the thread that dumps, as they do mincore(2). When pagemap or mincore cannot be
     /// read every bit is set, so the caller reads those pages.
-    fn mapped(
+    pub(super) fn mapped(
         &mut self,
         addr: usize,
         count: usize,
@@ -505,6 +518,8 @@ impl<T: WriteVolatile + std::io::Seek> SlotWriter<'_, '_, T> {
 pub enum MemoryError {
     /// Cannot dump memory: {0}
     WriteMemory(GuestMemoryError),
+    /// Cannot read the base memory file: {0}
+    ReadBase(io::Error),
     /// Cannot create mmap region: {0}
     MmapRegionError(MmapRegionError),
     /// Cannot create guest memory
@@ -1100,34 +1115,36 @@ impl<'a> GuestMemorySlot<'a> {
         out.finish()
     }
 
-    /// Dumps this slot onto the writer, seeking over each all-zero page of [`HOLE_GRANULE`]
-    /// bytes instead of writing it. Non-zero runs go from guest memory straight to the writer.
+    /// Dumps this slot onto the writer, seeking over each run of at least [`MIN_HOLE`] bytes of
+    /// all-zero pages of [`HOLE_GRANULE`] bytes instead of writing it. Runs of data go from guest
+    /// memory straight to the writer.
     ///
     /// The slot goes [`DUMP_CHUNK`] bytes at a time: each chunk is paged in with
-    /// MADV_POPULATE_READ, scanned, and has its non-zero runs written before the next chunk is
-    /// read. Given `absent`, the host pages of a chunk that have no page table entry
-    /// ([`DumpScratch::mapped`]) are seeked over without being paged in or read, and each run of
+    /// MADV_POPULATE_READ, scanned, and has its data written before the next chunk is read. With
+    /// [`AbsentPages::Skip`], the host pages of a chunk that have no page table entry
+    /// ([`DumpScratch::mapped`]) count as zeros without being paged in or read, and each run of
     /// pages between them is paged in and scanned on its own. That is correct only for anonymous
     /// memory whose missing pages no userfaultfd handler supplies, where such a page reads as
     /// zeros.
     fn dump_nonzero<T: WriteVolatile + std::io::Seek>(
         &self,
         writer: &mut T,
-        mut absent: Option<&mut DumpScratch>,
+        absent_pages: AbsentPages,
+        scratch: &mut DumpScratch,
     ) -> Result<(), MemoryError> {
         let len = self.slice.len();
         let page_size = host_page_size();
         let host = self.slice.ptr_guard().as_ptr() as usize;
-        // Bytes of zero pages to seek over before the next write. A zero run can span chunks.
-        let mut skip_size = 0;
+        // Zero bytes since the writer's position. A zero run can span chunks.
+        let mut zero_len = 0;
 
         for chunk_start in (0..len).step_by(DUMP_CHUNK) {
             let chunk_len = DUMP_CHUNK.min(len - chunk_start);
-            let Some(scratch) = absent.as_deref_mut() else {
+            if absent_pages == AbsentPages::Read {
                 let chunk = self.slice.subslice(chunk_start, chunk_len)?;
-                dump_nonzero_run(writer, &chunk, &mut skip_size)?;
+                dump_nonzero_run(writer, &chunk, &mut zero_len, scratch)?;
                 continue;
-            };
+            }
             let pages = chunk_len.div_ceil(page_size);
             let mapped = scratch.mapped(host + chunk_start, pages, page_size);
             let has_entry = |page: usize| mapped[page / 64] & (1 << (page % 64)) != 0;
@@ -1140,18 +1157,18 @@ impl<'a> GuestMemorySlot<'a> {
                 let run_len = (run_pages * page_size).min(chunk_len - run_start);
                 if has_entry(page) {
                     let run = self.slice.subslice(chunk_start + run_start, run_len)?;
-                    dump_nonzero_run(writer, &run, &mut skip_size)?;
+                    dump_nonzero_run(writer, &run, &mut zero_len, scratch)?;
                 } else {
-                    skip_size += run_len;
+                    zero_len += run_len;
                 }
                 page += run_pages;
             }
         }
 
-        // Seek over a trailing zero run too, so that the next slot starts writing at the correct
+        // Seek over a trailing zero run, so that the next slot starts writing at the correct
         // offset.
-        if skip_size > 0 {
-            seek_forward(writer, skip_size)?;
+        if zero_len > 0 {
+            seek_forward(writer, zero_len)?;
         }
         Ok(())
     }
@@ -2056,8 +2073,8 @@ where
     /// Mark memory range as dirty
     fn mark_dirty(&self, addr: GuestAddress, len: usize);
 
-    /// Dumps all contents of GuestMemoryMmap to a writer. With [`ZeroPages::Hole`], all-zero
-    /// pages are seeked over instead of written, and with [`AbsentPages::Skip`] so are the pages
+    /// Dumps all contents of GuestMemoryMmap to a writer. With [`ZeroPages::Hole`], runs of
+    /// all-zero pages of at least [`MIN_HOLE`] bytes are seeked over instead of written, and with [`AbsentPages::Skip`] so are the pages
     /// of anonymous memory that have no page table entry, without reading them. An unplugged slot
     /// cannot be read: its pages in `discarded` ([`Self::take_discarded`]) are written as zeros,
     /// or left as holes with [`ZeroPages::Hole`], and the rest of it is seeked over, so the file
@@ -2203,8 +2220,8 @@ impl GuestMemoryExtension for GuestMemoryMmap {
         }
     }
 
-    /// Dumps all contents of GuestMemoryMmap to a writer. With [`ZeroPages::Hole`], all-zero
-    /// pages are seeked over instead of written, and with [`AbsentPages::Skip`] so are the pages
+    /// Dumps all contents of GuestMemoryMmap to a writer. With [`ZeroPages::Hole`], runs of
+    /// all-zero pages of at least [`MIN_HOLE`] bytes are seeked over instead of written, and with [`AbsentPages::Skip`] so are the pages
     /// of anonymous memory that have no page table entry, without reading them. An unplugged slot
     /// cannot be read: its pages in `discarded` ([`Self::take_discarded`]) are written as zeros,
     /// or left as holes with [`ZeroPages::Hole`], and the rest of it is seeked over, so the file
@@ -2234,8 +2251,12 @@ impl GuestMemoryExtension for GuestMemoryMmap {
                         CleanGaps::Seek,
                     )?,
                     (ZeroPages::Hole(absent_pages), true) => {
-                        let skip_absent = anonymous && absent_pages == AbsentPages::Skip;
-                        mem_slot.dump_nonzero(writer, skip_absent.then_some(&mut scratch))?
+                        let absent_pages = if anonymous {
+                            absent_pages
+                        } else {
+                            AbsentPages::Read
+                        };
+                        mem_slot.dump_nonzero(writer, absent_pages, &mut scratch)?
                     }
                     // The file holds no data, so it already reads as zeros under the slot.
                     (ZeroPages::Hole(_), false) => seek_forward(writer, mem_slot.slice.len())?,
@@ -3252,32 +3273,35 @@ mod tests {
 
     #[test]
     fn test_dump_leaves_zero_pages_as_holes() {
-        let page = HOLE_GRANULE;
-        // Region 1 holds [ones, zero, zero, a page whose last byte is two, zero]. It ends in a
-        // zero page, so region 2 lands at the right file offset only if that page is seeked
-        // over. Region 2 holds [zero, threes, threes, zero] and ends the file in a zero page.
-        // The zero pages are never written, so AbsentPages::Skip leaves them out unread where
-        // the host page is no larger than a granule.
+        // One unit is the shortest hole. Region 1 holds [ones, zero, zero, a unit whose pages all
+        // end in two, zero]. It ends in a zero unit, so region 2 lands at the right file offset
+        // only if that unit is seeked over. Region 2 holds [zero, threes, threes, zero] and ends
+        // the file in a zero unit. The zero units are never written, so AbsentPages::Skip leaves
+        // them out unread where the host page is no larger than a unit.
+        let unit = MIN_HOLE;
         let regions = [
-            (GuestAddress(0), page * 5),
-            (GuestAddress(page as u64 * 8), page * 4),
+            (GuestAddress(0), unit * 5),
+            (GuestAddress(unit as u64 * 8), unit * 4),
         ];
+        let mut twos = vec![0u8; unit];
+        twos.chunks_mut(HOLE_GRANULE)
+            .for_each(|granule| *granule.last_mut().unwrap() = 2);
         for absent_pages in [AbsentPages::Read, AbsentPages::Skip] {
             let guest_memory =
                 into_region_ext(anonymous(&regions, false, HugePageConfig::None).unwrap());
             guest_memory
-                .write_slice(&vec![1u8; page], GuestAddress(0))
+                .write_slice(&vec![1u8; unit], GuestAddress(0))
                 .unwrap();
             guest_memory
-                .write_slice(&[2u8], GuestAddress(page as u64 * 4 - 1))
+                .write_slice(&twos, GuestAddress(unit as u64 * 3))
                 .unwrap();
             guest_memory
-                .write_slice(&vec![3u8; page * 2], GuestAddress(page as u64 * 9))
+                .write_slice(&vec![3u8; unit * 2], GuestAddress(unit as u64 * 9))
                 .unwrap();
             let memory_state = guest_memory.describe();
 
             // The file starts empty and at its full length, as snapshot_memory_to_path leaves it.
-            let total = page as u64 * 9;
+            let total = unit as u64 * 9;
             let mut memory_file = TempFile::new().unwrap().into_file();
             memory_file.set_len(total).unwrap();
             guest_memory
@@ -3293,11 +3317,11 @@ mod tests {
                 "{absent_pages:?}"
             );
 
-            // Only the pages holding a non-zero byte are data.
-            let page = page as u64;
+            // Only the units holding a non-zero byte are data.
+            let unit = unit as u64;
             assert_eq!(
                 data_runs(&memory_file),
-                vec![(0, page), (page * 3, page), (page * 6, page * 2)],
+                vec![(0, unit), (unit * 3, unit), (unit * 6, unit * 2)],
                 "{absent_pages:?}"
             );
 
@@ -3323,6 +3347,67 @@ mod tests {
                     "{absent_pages:?}: region at {address:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn test_dump_writes_a_gap_shorter_than_a_hole() {
+        // [data, a gap one page short of MIN_HOLE, data, MIN_HOLE of zeros, data], where the zeros
+        // have page table entries, and the same where they have none. The pages that have none are
+        // written as zeros without being read, which would map the shared zero page there.
+        let page = host_page_size();
+        let hole = MIN_HOLE / page;
+        let data = [0, hole, 2 * hole + 1];
+        let pages = data[2] + 1;
+        // No transparent huge page fits.
+        assert!(pages * page < mib_to_bytes(2));
+        for (touched, absent_pages) in [
+            (true, AbsentPages::Read),
+            (true, AbsentPages::Skip),
+            (false, AbsentPages::Read),
+            (false, AbsentPages::Skip),
+        ] {
+            let what = format!("touched {touched}, {absent_pages:?}");
+            let size = pages * page;
+            let guest_memory = into_region_ext(
+                anonymous(&[(GuestAddress(0), size)], false, HugePageConfig::None).unwrap(),
+            );
+            let mut contents = vec![0u8; size];
+            for (n, start) in data.iter().map(|n| (*n, n * page)) {
+                contents[start..start + page].fill(u8::try_from(n + 1).unwrap());
+            }
+            for n in (0..pages).filter(|n| touched || data.contains(n)) {
+                let start = n * page;
+                guest_memory
+                    .write_slice(&contents[start..start + page], GuestAddress(start as u64))
+                    .unwrap();
+            }
+            let before = resident(&guest_memory, GuestAddress(0), size);
+
+            let mut memory_file = TempFile::new().unwrap().into_file();
+            memory_file.set_len(size as u64).unwrap();
+            guest_memory
+                .dump(
+                    &mut memory_file,
+                    ZeroPages::Hole(absent_pages),
+                    &guest_memory.take_discarded(),
+                )
+                .unwrap();
+
+            let page = page as u64;
+            assert_eq!(
+                data_runs(&memory_file),
+                vec![(0, (hole as u64 + 1) * page), (data[2] as u64 * page, page)],
+                "{what}"
+            );
+            if absent_pages == AbsentPages::Skip {
+                let after = resident(&guest_memory, GuestAddress(0), size);
+                assert_eq!(after, before, "{what}: the dump mapped pages");
+            }
+            let mut dumped = Vec::new();
+            memory_file.rewind().unwrap();
+            memory_file.read_to_end(&mut dumped).unwrap();
+            assert!(dumped == contents, "{what}: the file differs from guest memory");
         }
     }
 
@@ -3388,8 +3473,8 @@ mod tests {
     fn test_dump_reports_a_failed_write_in_both_modes() {
         let page = HOLE_GRANULE;
         // Guest memory of two pages, one of them all zero. With the zero page second, a Hole dump
-        // writes the first page when its scan reaches the zero page; with the zero page first, it
-        // writes the second page at the end of the chunk. A Write dump writes the whole slot.
+        // writes the first page at the end of the chunk; with the zero page first, it writes the
+        // zeros before the data. A Write dump writes the whole slot.
         for zero_page in [1, 0] {
             for zero_pages in [
                 ZeroPages::Write,
@@ -3535,7 +3620,8 @@ mod tests {
     fn test_dump_hole_writes_at_most_one_chunk_at_a_time() {
         let (page, chunk) = (HOLE_GRANULE, DUMP_CHUNK);
         // [zero page, a non-zero run longer than a chunk that crosses the first chunk boundary,
-        // a zero run that crosses the second, one non-zero page, one trailing zero page]. Only
+        // a zero run that crosses the second, one non-zero page, one trailing zero page]. The
+        // first zero page is shorter than a hole, so it is written. Only
         // the non-zero runs are written to guest memory, so with AbsentPages::Skip the zero runs
         // are scanned where a transparent huge page backs them and left out unread elsewhere.
         let size = chunk * 2 + page * 3;
@@ -3583,7 +3669,7 @@ mod tests {
             let (page, chunk) = (page as u64, chunk as u64);
             assert_eq!(
                 data_runs(&writer.file),
-                vec![(page, chunk + page), (chunk * 2 + page, page)],
+                vec![(0, chunk + page * 2), (chunk * 2 + page, page)],
                 "{absent_pages:?}"
             );
             let mut written = Vec::new();

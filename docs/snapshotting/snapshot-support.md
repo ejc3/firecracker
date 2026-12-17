@@ -312,6 +312,24 @@ Details about the required and optional fields can be found in the
 - The separate block device file components of the snapshot have to be handled
   by the user.
 
+#### Creating a full snapshot of a microVM restored through userfaultfd
+
+A full snapshot reads all of guest memory. After a restore through userfaultfd
+every page the guest has not touched is then a fault that the page fault handler
+answers, one at a time, while the microVM is paused. The optional
+`base_mem_file_path` field names the memory file the microVM was restored from.
+Pages that are not in memory are then read from that file, and the pages that
+are, or that the host swapped out, from guest memory. The new file is complete
+and does not need the base afterwards. It is written in file order by several
+threads, with `O_DIRECT` where the filesystem has it.
+
+The request is refused before anything is written unless `snapshot_type` is
+`Full`, `mem_file_path` is new or empty, the base has the size of guest memory,
+guest memory is anonymous memory configured before the boot, and the microVM has
+no balloon device: a page the guest gave back is not in memory either, and reads
+as zeros. Firecracker cannot check that the file is the right one. A wrong base
+gives a snapshot with wrong memory.
+
 #### Creating diff snapshots
 
 For creating a diff snapshot, you should use the same API command, but with
@@ -351,12 +369,13 @@ huge page in place, and the diff reads them like any other written page. If a
 discard of an unplugged virtio-mem slot fails, diff snapshots are refused until
 a full snapshot has been taken: a snapshot cannot read an unplugged slot to see
 what the failed discard left. If
-`track_dirty_pages` is not enabled, Firecracker uses the
-[`mincore(2)`][man mincore] syscall to determine which pages to include in the
-snapshot. As such, this mode of snapshot taking will only work _if swap is
-disabled_, as mincore does not consider pages written to swap to be "in core". A
-freed page is not in core either, so these diffs leave it out, and a file they
-are merged into keeps its old bytes there. This potentially results in bigger
+`track_dirty_pages` is not enabled, Firecracker includes every page that
+[`mincore(2)`][man mincore] or `/proc/self/pagemap` shows to hold something, in
+memory or swapped out. Where it cannot open pagemap (a jail without `/proc`) it
+uses mincore alone, which does not see swapped pages, so this mode then only
+works _if swap is disabled_. A freed page holds
+nothing either, so these diffs leave it out, and a file they are merged into
+keeps its old bytes there. This potentially results in bigger
 memory files (although they are still sparse), but avoids the runtime overhead
 of dirty page logging.
 
