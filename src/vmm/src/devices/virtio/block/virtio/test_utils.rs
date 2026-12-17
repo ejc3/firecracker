@@ -198,6 +198,40 @@ impl<'a, 'b> RequestDescriptorChain<'a, 'b> {
     }
 }
 
+/// Where [`set_scattered_request`] puts the header of a request, and its status.
+#[cfg(test)]
+pub const SCATTERED_HEADER_ADDR: GuestAddress = GuestAddress(0x4000);
+#[cfg(test)]
+pub const SCATTERED_STATUS_ADDR: GuestAddress = GuestAddress(0x5000);
+
+/// Makes one request available in `vq` whose data is in `pieces` (address and length), in the
+/// descriptors 1 and up. `data_flags` are the flags of the data descriptors, without the one that
+/// says that the chain goes on.
+#[cfg(test)]
+pub fn set_scattered_request(
+    vq: &VirtQueue,
+    header: RequestHeader,
+    pieces: &[(u64, u32)],
+    data_flags: u16,
+) {
+    vq.memory()
+        .write_obj(header, SCATTERED_HEADER_ADDR)
+        .unwrap();
+    vq.memory()
+        .write_obj(0xffu8, SCATTERED_STATUS_ADDR)
+        .unwrap();
+    vq.dtable[0].set(SCATTERED_HEADER_ADDR.0, 16, VIRTQ_DESC_F_NEXT, 1);
+    let mut index = 1;
+    for &(addr, len) in pieces {
+        vq.dtable[usize::from(index)].set(addr, len, data_flags | VIRTQ_DESC_F_NEXT, index + 1);
+        index += 1;
+    }
+    vq.dtable[usize::from(index)].set(SCATTERED_STATUS_ADDR.0, 1, VIRTQ_DESC_F_WRITE, 0);
+    vq.avail.ring[0].set(0);
+    vq.avail.idx.set(1);
+    vq.used.idx.set(0);
+}
+
 /// Puts a descriptor chain of length three into the given [`VirtQueue`].
 ///
 /// This chain follows the skeleton of a block device request, e.g. the first
