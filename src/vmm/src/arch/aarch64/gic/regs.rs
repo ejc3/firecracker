@@ -39,6 +39,12 @@ pub struct GicState {
     pub gic_vcpu_states: Vec<GicVcpuState>,
     /// The state of the ITS device. Only present with GICv3.
     pub its_state: Option<ItsRegisterState>,
+    /// The input line of every SPI (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), one bitmap of 32
+    /// interrupts per entry from the first SPI. GICv3 only; empty with GICv2. A user read of
+    /// GICD_ISPENDR returns the latch alone, so without these a level-triggered interrupt
+    /// that is asserted and not yet acknowledged at the save is not pending after the
+    /// restore.
+    pub spi_line_levels: Vec<u32>,
 }
 
 impl GicState {
