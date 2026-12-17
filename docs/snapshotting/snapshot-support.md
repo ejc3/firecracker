@@ -349,12 +349,13 @@ huge page in place, and the diff reads them like any other written page. If a
 discard of an unplugged virtio-mem slot fails, diff snapshots are refused until
 a full snapshot has been taken: a snapshot cannot read an unplugged slot to see
 what the failed discard left. If
-`track_dirty_pages` is not enabled, Firecracker uses the
-[`mincore(2)`][man mincore] syscall to determine which pages to include in the
-snapshot. As such, this mode of snapshot taking will only work _if swap is
-disabled_, as mincore does not consider pages written to swap to be "in core". A
-freed page is not in core either, so these diffs leave it out, and a file they
-are merged into keeps its old bytes there. This potentially results in bigger
+`track_dirty_pages` is not enabled, Firecracker includes every page that
+[`mincore(2)`][man mincore] or `/proc/self/pagemap` shows to hold something, in
+memory or swapped out. Where it cannot open pagemap (a jail without `/proc`) it
+uses mincore alone, which does not see swapped pages, so this mode then only
+works _if swap is disabled_. A freed page holds
+nothing either, so these diffs leave it out, and a file they are merged into
+keeps its old bytes there. This potentially results in bigger
 memory files (although they are still sparse), but avoids the runtime overhead
 of dirty page logging.
 

@@ -656,7 +656,7 @@ impl KvmVm {
                         let pages = if private_file {
                             written_private_pages(addr, len)?
                         } else {
-                            mincore_bitmap(addr, len)?
+                            resident_or_swapped_pages(addr, len)?
                         };
                         bitmap[region.slot_words(i)].copy_from_slice(&pages);
                     }
@@ -952,6 +952,39 @@ fn pagemap_written(entry: u64) -> bool {
 /// it did before: every resident page of the slot, so the Diff is larger, and complete while the
 /// host does not swap.
 fn written_private_pages(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
+    match pagemap_bitmap(addr, len, pagemap_written)? {
+        Some(bitmap) => Ok(bitmap),
+        None => mincore_bitmap(addr, len),
+    }
+}
+
+/// The dirty bitmap of a memslot of anonymous memory with dirty tracking off: every page that
+/// holds something, in memory or swapped out. A Diff leaves the other pages out, and its reader
+/// takes them from the parent, so a swapped page left out would lose what the guest wrote.
+///
+/// mincore(2) alone reports a swapped page as not resident. /proc/self/pagemap shows every small
+/// page that holds something as present or swapped, also when the host moves the page between
+/// the two reads. mincore covers the hugetlb entries that pagemap shows as neither. A process
+/// that cannot open pagemap gets the resident pages, which are all of them only while the host
+/// does not swap.
+fn resident_or_swapped_pages(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
+    let mut bitmap = mincore_bitmap(addr, len)?;
+    let holds_something = |entry| entry & (PAGEMAP_PRESENT | PAGEMAP_SWAPPED) != 0;
+    if let Some(entries) = pagemap_bitmap(addr, len, holds_something)? {
+        for (word, entries) in bitmap.iter_mut().zip(entries) {
+            *word |= entries;
+        }
+    }
+    Ok(bitmap)
+}
+
+/// The pages of `[addr, addr + len)` whose /proc/self/pagemap entry `wanted` accepts, or `None`
+/// when pagemap cannot be opened.
+fn pagemap_bitmap(
+    addr: *mut u8,
+    len: usize,
+    wanted: impl Fn(u64) -> bool,
+) -> Result<Option<Vec<u64>>, VmError> {
     use std::io::{Read, Seek, SeekFrom};
     let page_size = host_page_size();
     let pages = len / page_size;
@@ -963,7 +996,7 @@ fn written_private_pages(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError>
                 "Cannot open /proc/self/pagemap ({err}), so a Diff takes every resident page of \
                  a slot without dirty tracking (mincore)"
             );
-            return mincore_bitmap(addr, len);
+            return Ok(None);
         }
     };
     file.seek(SeekFrom::Start((addr as usize / page_size * 8) as u64))
@@ -976,24 +1009,18 @@ fn written_private_pages(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError>
         let bytes = &mut entries[..count * 8];
         file.read_exact(bytes).map_err(VmError::Pagemap)?;
         for (i, entry) in bytes.chunks_exact(8).enumerate() {
-            if pagemap_written(u64::from_ne_bytes(entry.try_into().unwrap())) {
+            if wanted(u64::from_ne_bytes(entry.try_into().unwrap())) {
                 bitmap[(page + i) / 64] |= 1 << ((page + i) % 64);
             }
         }
         page += count;
     }
-    Ok(bitmap)
+    Ok(Some(bitmap))
 }
 
-/// Use `mincore(2)` to overapproximate the dirty bitmap for the given memslot. To be used
-/// if a diff snapshot is requested, but dirty page tracking wasn't enabled.
+/// The pages of the given memslot that mincore(2) reports in memory. One the host swapped out is
+/// not among them.
 fn mincore_bitmap(addr: *mut u8, len: usize) -> Result<Vec<u64>, VmError> {
-    // TODO: Once Host 5.10 goes out of support, we can make this more robust and work on
-    // swap-enabled systems, by doing mlock2(MLOCK_ONFAULT)/munlock() in this function (to
-    // force swapped-out pages to get paged in, so that mincore will consider them incore).
-    // However, on AMD (m6a/m7a) 5.10, doing so introduces a 100%/30ms regression to snapshot
-    // creation, even if swap is disabled, so currently it cannot be done.
-
     // Mincore always works at PAGE_SIZE granularity, even if the VMA we are dealing with
     // is a hugetlbfs VMA (e.g. to report a single hugepage as "present", mincore will
     // give us 512 4k markers with the lowest bit set).
@@ -1074,6 +1101,51 @@ pub(crate) mod tests {
         // SAFETY: the mapping made above.
         unsafe { libc::munmap(addr, 16 * page) };
         assert_eq!(bitmap, vec![(1 << 3) | (1 << 7) | (1 << 9)]);
+    }
+
+    /// Has the host swap out the page at `page`, and says whether it did: a host without swap
+    /// does not.
+    fn swap_out(page: *mut u8) -> bool {
+        // SAFETY: `page` is a page of a mapping of the caller.
+        let ret = unsafe { libc::madvise(page.cast(), host_page_size(), libc::MADV_PAGEOUT) };
+        // Reclaim frees the page once its write to swap completes.
+        ret == 0
+            && (0..250).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                mincore_bitmap(page, host_page_size()).unwrap() == [0]
+            })
+    }
+
+    #[test]
+    fn test_an_untracked_diff_has_the_pages_the_host_swapped_out() {
+        // A clone of 0xCD memory without dirty tracking. The guest wrote pages 1 and 3, and the
+        // host swapped page 3 out. A Diff that took it for an untouched page would leave the
+        // parent's bytes in the snapshot.
+        let page = host_page_size();
+        let size = mib_to_bytes(1);
+        let mut vm = setup_vm();
+        vm.register_dram_memory_regions(
+            anonymous(&[(GuestAddress(0), size)], false, HugePageConfig::None).unwrap(),
+        )
+        .unwrap();
+        let mem = vm.guest_memory();
+        let at = |index: usize| GuestAddress((index * page) as u64);
+        mem.write_slice(&vec![0x11; page], at(1)).unwrap();
+        mem.write_slice(&vec![0x33; page], at(3)).unwrap();
+        if !swap_out(mem.get_host_address(at(3)).unwrap()) {
+            println!("Skipping: the host did not swap the page out; this test needs swap");
+            return;
+        }
+
+        let dir = TempDir::new().unwrap();
+        let target = dir.as_path().join("memory");
+        std::fs::write(&target, vec![0xcdu8; size]).unwrap();
+        vm.snapshot_memory_to_path(&target, SnapshotType::Diff, false)
+            .unwrap();
+        let mut expected = vec![0xcdu8; size];
+        expected[page..2 * page].fill(0x11);
+        expected[3 * page..4 * page].fill(0x33);
+        assert_eq!(first_difference(&target, &expected), None);
     }
 
     #[test]
