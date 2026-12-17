@@ -63,7 +63,7 @@ pub const MIN_HOLE: usize = 64 * 1024;
 /// How much guest memory a Full dump into an empty file pages in and scans at a time. A run of
 /// non-zero pages is written where the scan ends it or at the end of its chunk, so the chunk
 /// bounds the size of each write and the time between populating a chunk and writing it.
-const DUMP_CHUNK: usize = mib_to_bytes(2);
+pub(super) const DUMP_CHUNK: usize = mib_to_bytes(2);
 
 /// The most host pages in a [`DUMP_CHUNK`]: a host page is at least 4 KiB.
 const DUMP_CHUNK_PAGES: usize = DUMP_CHUNK / 4096;
@@ -305,7 +305,7 @@ fn with_entries(pagemap: &[u64], resident: &[u8]) -> u64 {
 
 /// State that one dump shares across the slots it writes.
 #[derive(Debug, Default)]
-struct DumpScratch {
+pub(super) struct DumpScratch {
     /// The zeros the dump writes from, allocated on first use.
     zeros: Vec<u8>,
     /// /proc/self/pagemap: `None` until first use, then the open file, or `None` when it cannot
@@ -337,7 +337,7 @@ impl DumpScratch {
     /// /proc/self/pagemap is read with lseek(2) and read(2), which Firecracker's seccomp filters
     /// allow on the thread that dumps, as they do mincore(2). When pagemap or mincore cannot be
     /// read every bit is set, so the caller reads those pages.
-    fn mapped(
+    pub(super) fn mapped(
         &mut self,
         addr: usize,
         count: usize,
@@ -518,6 +518,8 @@ impl<T: WriteVolatile + std::io::Seek> SlotWriter<'_, '_, T> {
 pub enum MemoryError {
     /// Cannot dump memory: {0}
     WriteMemory(GuestMemoryError),
+    /// Cannot read the base memory file: {0}
+    ReadBase(io::Error),
     /// Cannot create mmap region: {0}
     MmapRegionError(MmapRegionError),
     /// Cannot create guest memory

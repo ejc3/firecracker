@@ -62,6 +62,11 @@ pub struct CreateSnapshotParams {
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
     pub sync_snapshot_files: bool,
+    /// The memory file that guest memory was restored from. A page that is not in memory is
+    /// taken from it, not asked from the memory server. Only for a full snapshot into a new or
+    /// empty file, of a VM without a balloon.
+    #[serde(default)]
+    pub base_mem_file_path: Option<PathBuf>,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].

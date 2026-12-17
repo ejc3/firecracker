@@ -317,6 +317,7 @@ fn verify_create_snapshot(
         snapshot_path: snapshot_file.as_path().to_path_buf(),
         mem_file_path: memory_file.as_path().to_path_buf(),
         sync_snapshot_files: true,
+        base_mem_file_path: None,
     };
 
     controller
@@ -455,6 +456,7 @@ fn test_the_guest_counter_stands_still_from_the_pause_to_the_resume_of_a_clone()
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: snapshot_file.as_path().to_path_buf(),
                 mem_file_path: memory_file.as_path().to_path_buf(),
+                base_mem_file_path: None,
                 sync_snapshot_files: true,
             }),
             &mut event_manager,
@@ -630,6 +632,7 @@ fn snapshot_paused_microvm(
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: snapshot_file.as_path().to_path_buf(),
                 mem_file_path: memory_file.as_path().to_path_buf(),
+                base_mem_file_path: None,
                 sync_snapshot_files: true,
             }),
             event_manager,
