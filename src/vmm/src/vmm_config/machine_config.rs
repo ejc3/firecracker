@@ -152,6 +152,9 @@ pub struct MachineConfig {
     /// `PUT /snapshot/load`, of any type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mem_backend: Option<MemBackendConfig>,
+    /// Allocate all guest memory and map it into the guest before the vCPUs start.
+    #[serde(default)]
+    pub prefault_memory: bool,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -196,6 +199,7 @@ impl Default for MachineConfig {
             huge_pages: HugePageConfig::None,
             pcie_hotplug_ports: 0,
             mem_backend: None,
+            prefault_memory: false,
             #[cfg(feature = "gdb")]
             gdb_socket_path: None,
         }
@@ -237,6 +241,9 @@ pub struct MachineConfigUpdate {
     /// `"mem_backend": null`.
     #[serde(default, deserialize_with = "deserialize_some")]
     pub mem_backend: Option<Option<MemBackendConfig>>,
+    /// Allocate all guest memory and map it into the guest before the vCPUs start.
+    #[serde(default)]
+    pub prefault_memory: Option<bool>,
     /// GDB socket address.
     #[cfg(feature = "gdb")]
     #[serde(default)]
@@ -273,6 +280,7 @@ impl From<MachineConfig> for MachineConfigUpdate {
             huge_pages: Some(cfg.huge_pages),
             pcie_hotplug_ports: Some(cfg.pcie_hotplug_ports),
             mem_backend: Some(cfg.mem_backend),
+            prefault_memory: Some(cfg.prefault_memory),
             #[cfg(feature = "gdb")]
             gdb_socket_path: cfg.gdb_socket_path,
         }
@@ -360,6 +368,7 @@ impl MachineConfig {
             huge_pages: page_config,
             pcie_hotplug_ports,
             mem_backend,
+            prefault_memory: update.prefault_memory.unwrap_or(self.prefault_memory),
             #[cfg(feature = "gdb")]
             gdb_socket_path: update.gdb_socket_path.clone(),
         })

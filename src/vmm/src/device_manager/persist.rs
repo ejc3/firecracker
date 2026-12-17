@@ -1022,7 +1022,8 @@ mod tests {
     "smt": false,
     "track_dirty_pages": false,
     "huge_pages": "None",
-    "pcie_hotplug_ports": 0
+    "pcie_hotplug_ports": 0,
+    "prefault_memory": false
   }},
   "metrics": null,
   "mmds-config": {{
