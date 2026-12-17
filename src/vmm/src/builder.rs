@@ -393,6 +393,14 @@ pub fn build_microvm_for_boot(
         vm_resources.nv2_enabled,
     )?;
 
+    if vm_resources.machine_config.prefault_memory {
+        let vcpu_fds: Vec<_> = vcpus
+            .iter()
+            .map(|vcpu| vcpu.kvm_vcpu.fd.as_raw_fd())
+            .collect();
+        crate::vstate::prefault::prefault(kvm_vm.guest_memory(), &vcpu_fds);
+    }
+
     // Own the guest's counter from the start: a VM-wide offset that makes CNTPCT and CNTVCT
     // start at zero, which pause_vm and resume_vm then advance by the length of each pause.
     #[cfg(target_arch = "aarch64")]
