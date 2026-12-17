@@ -119,4 +119,85 @@ mod tests {
         restore_state(gic_fd, its_fd, &mpidr, &vm_state).unwrap();
         restore_state(gic_fd, its_fd, &[1, 2], &vm_state).unwrap_err();
     }
+
+    /// Reads the input line of SPI `intid` (KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO), which no
+    /// register of the distributor shows to userspace: a user read of GICD_ISPENDR returns
+    /// the latch alone.
+    fn spi_line_level(gic_fd: &DeviceFd, intid: u32) -> bool {
+        let base = intid - intid % 32;
+        let mut val: u32 = 0;
+        let mut attr = kvm_bindings::kvm_device_attr {
+            group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_LEVEL_INFO,
+            attr: u64::from(
+                (kvm_bindings::VGIC_LEVEL_INFO_LINE_LEVEL
+                    << kvm_bindings::KVM_DEV_ARM_VGIC_LINE_LEVEL_INFO_SHIFT)
+                    | base,
+            ),
+            addr: &mut val as *mut u32 as u64,
+            flags: 0,
+        };
+        unsafe {
+            gic_fd.get_device_attr(&mut attr).unwrap();
+        }
+        val & (1 << (intid - base)) != 0
+    }
+
+    #[test]
+    fn test_a_level_interrupt_asserted_at_the_save_is_asserted_after_the_restore() {
+        // KVM_IRQ_LINE's encoding of an SPI: the type in bits 24 to 27, the INTID below.
+        const KVM_ARM_IRQ_TYPE_SPI: u32 = 1;
+        const KVM_ARM_IRQ_TYPE_SHIFT: u32 = 24;
+        // A level-triggered SPI, raised by a device and not yet acknowledged by the guest.
+        let intid = crate::arch::SPI_START + 40;
+        let mpidrs = [0u64];
+
+        let kvm = Kvm::new().unwrap();
+        let source = kvm.create_vm().unwrap();
+        let _source_vcpu = source.create_vcpu(0).unwrap();
+        let source_gic = create_gic(&source, 1, Some(GICVersion::GICV3)).unwrap();
+        // KVM starts every SPI edge-triggered. A guest whose device tree says level writes
+        // GICD_ICFGR; this makes the 16 SPIs of `intid`'s register level-triggered.
+        let level: u32 = 0;
+        source_gic
+            .device_fd()
+            .set_device_attr(&kvm_bindings::kvm_device_attr {
+                group: kvm_bindings::KVM_DEV_ARM_VGIC_GRP_DIST_REGS,
+                attr: 0x0C00 + u64::from(intid / 16) * 4,
+                addr: &level as *const u32 as u64,
+                flags: 0,
+            })
+            .unwrap();
+        source
+            .set_irq_line(
+                (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | intid,
+                true,
+            )
+            .unwrap();
+        assert!(spi_line_level(source_gic.device_fd(), intid));
+
+        let state = save_state(
+            source_gic.device_fd(),
+            source_gic.its_fd().unwrap(),
+            &mpidrs,
+        )
+        .unwrap();
+
+        let clone = kvm.create_vm().unwrap();
+        let _clone_vcpu = clone.create_vcpu(0).unwrap();
+        let clone_gic = create_gic(&clone, 1, Some(GICVersion::GICV3)).unwrap();
+        restore_state(
+            clone_gic.device_fd(),
+            clone_gic.its_fd().unwrap(),
+            &mpidrs,
+            &state,
+        )
+        .unwrap();
+
+        // Without the line the interrupt is neither latched nor asserted in the clone, and
+        // the guest never takes it.
+        assert!(
+            spi_line_level(clone_gic.device_fd(), intid),
+            "SPI {intid} was asserted at the save and is not asserted after the restore"
+        );
+    }
 }
