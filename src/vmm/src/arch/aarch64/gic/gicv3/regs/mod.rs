@@ -4,6 +4,7 @@
 mod dist_regs;
 mod icc_regs;
 pub mod its_regs;
+mod level_info;
 mod redist_regs;
 
 use its_regs::{ItsRegisterState, its_save_tables};
@@ -31,12 +32,18 @@ pub fn save_state(
         })
     }
 
+    let spi_line_levels = match mpidrs.first() {
+        Some(mpidr) => level_info::get_spi_line_levels(gic_device, *mpidr)?,
+        None => Vec::new(),
+    };
+
     let its_state = ItsRegisterState::save(its_device)?;
 
     Ok(GicState {
         dist: dist_regs::get_dist_regs(gic_device)?,
         gic_vcpu_states: vcpu_states,
         its_state: Some(its_state),
+        spi_line_levels,
     })
 }
 
@@ -61,7 +68,14 @@ pub fn restore_state(
         .its_state
         .as_ref()
         .ok_or(GicError::MissingItsState)?
-        .restore(its_device)
+        .restore(its_device)?;
+
+    // Last, after the configuration (GICD_ICFGR) and the latches: a line written as asserted
+    // queues its interrupt at once.
+    if let Some(mpidr) = mpidrs.first() {
+        level_info::set_spi_line_levels(gic_device, *mpidr, &state.spi_line_levels)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
