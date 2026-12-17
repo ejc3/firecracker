@@ -31,6 +31,7 @@ use crate::device_manager::{DevicePersistError, DevicesState};
 // serialised virtio transport variant.
 pub use crate::device_manager::VirtioDevicesState;
 use crate::devices::virtio::block::persist::BlockState;
+use crate::devices::virtio::device::VirtioDeviceType;
 use crate::logger::{info, warn};
 use crate::mem_backend::{Handshake, HandshakeError};
 use crate::resources::VmResources;
@@ -42,7 +43,7 @@ use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
 use crate::vmm_config::snapshot::{
-    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, NetworkOverride,
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, NetworkOverride, SnapshotType,
 };
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
@@ -151,6 +152,8 @@ pub enum MicrovmStateError {
 #[rustfmt::skip]
 #[derive(Debug, thiserror::Error, displaydoc::Display)]
 pub enum CreateSnapshotError {
+    /// Cannot take absent pages from base_mem_file_path: {0}
+    Base(String),
     /// Cannot get dirty bitmap: {0}
     DirtyBitmap(#[from] VmError),
     /// Cannot write memory file: {0}
@@ -191,6 +194,9 @@ pub fn create_snapshot(
 ) -> Result<(), CreateSnapshotError> {
     vmm.can_snapshot(params.snapshot_type)
         .map_err(CreateSnapshotError::MicrovmState)?;
+    if let Some(base) = &params.base_mem_file_path {
+        check_base(vmm, params, base)?;
+    }
 
     let microvm_state = vmm
         .save_state(vm_info)
@@ -211,15 +217,49 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
-    kvm_vm.snapshot_memory_to_path(
-        &params.mem_file_path,
-        params.snapshot_type,
-        params.sync_snapshot_files,
-    )?;
+    match &params.base_mem_file_path {
+        Some(base) => kvm_vm.snapshot_memory_from_base(
+            &params.mem_file_path,
+            base,
+            params.sync_snapshot_files,
+        )?,
+        None => kvm_vm.snapshot_memory_to_path(
+            &params.mem_file_path,
+            params.snapshot_type,
+            params.sync_snapshot_files,
+        )?,
+    }
     // The memory file now holds all of the guest memory, so Diff snapshots can build on it
     vmm.can_create_diff_snapshots = true;
 
     Ok(())
+}
+
+/// Refuses a base where a page that is not in memory can hold something else than the base's
+/// bytes, before anything is written.
+fn check_base(
+    vmm: &Vmm,
+    params: &CreateSnapshotParams,
+    base: &Path,
+) -> Result<(), CreateSnapshotError> {
+    let mut has_balloon = false;
+    vmm.device_manager.for_each_virtio_device(|device_type, _| {
+        has_balloon |= device_type == VirtioDeviceType::Balloon;
+    });
+    let refusal = if params.snapshot_type != SnapshotType::Full {
+        Some("the snapshot is not a full one".to_string())
+    } else if has_balloon {
+        // The guest may have given a page back, which then reads as zeros.
+        Some("the VM has a balloon".to_string())
+    } else {
+        vmm.vm
+            .as_kvm()
+            .and_then(|vm| vm.refuses_base(&params.mem_file_path, base))
+    };
+    match refusal {
+        Some(why) => Err(CreateSnapshotError::Base(why)),
+        None => Ok(()),
+    }
 }
 
 fn snapshot_state_to_file(
@@ -1450,6 +1490,7 @@ mod tests {
             snapshot_path: snapshot_file.as_path().to_path_buf(),
             mem_file_path: mem_file.as_path().to_path_buf(),
             sync_snapshot_files: false,
+            base_mem_file_path: None,
         };
         let diff_rejected = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
             matches!(
@@ -1475,6 +1516,57 @@ mod tests {
         create_snapshot(&mut vmm, &vm_info, &params).unwrap();
         params.snapshot_type = SnapshotType::Diff;
         create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+    }
+
+    #[test]
+    fn test_a_base_is_refused_before_anything_is_written() {
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let path = |name: &str| dir.as_path().join(name);
+        let mut vmm = default_vmm();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+        let vm_info = VmInfo::from(&vmm);
+        let size = crate::mem_size_mib(vmm.vm.as_kvm().unwrap().guest_memory()) << 20;
+        File::create(path("base")).unwrap().set_len(size).unwrap();
+        File::create(path("short")).unwrap().set_len(4096).unwrap();
+        std::fs::write(path("used"), b"x").unwrap();
+        let params = |snapshot_type, base: &str, memory: &str| CreateSnapshotParams {
+            snapshot_type,
+            snapshot_path: path("state"),
+            mem_file_path: path(memory),
+            sync_snapshot_files: false,
+            base_mem_file_path: Some(path(base)),
+        };
+        let refusal = |vmm: &mut Vmm, params: &CreateSnapshotParams| {
+            let Err(CreateSnapshotError::Base(why)) = create_snapshot(vmm, &vm_info, params) else {
+                panic!("not refused: {params:?}");
+            };
+            // fcvm tells this refusal from a failed save by these words.
+            assert!(
+                CreateSnapshotError::Base(why.clone())
+                    .to_string()
+                    .starts_with("Cannot take absent pages from base_mem_file_path: ")
+            );
+            assert!(!path("state").exists(), "the state was written: {why}");
+            assert!(!path("memory").exists(), "the memory file was made: {why}");
+            why
+        };
+        let full = SnapshotType::Full;
+        assert!(refusal(&mut vmm, &params(SnapshotType::Diff, "base", "memory")).contains("full"));
+        assert!(refusal(&mut vmm, &params(full, "short", "memory")).contains("4096 bytes"));
+        assert!(refusal(&mut vmm, &params(full, "none", "memory")).contains("cannot be read"));
+        assert!(refusal(&mut vmm, &params(full, "base", "used")).contains("not empty"));
+
+        let mut cmdline = default_kernel_cmdline();
+        let mut event_manager = EventManager::new().unwrap();
+        let balloon = BalloonDeviceConfig {
+            amount_mib: 0,
+            deflate_on_oom: false,
+            stats_polling_interval_s: 0,
+            free_page_hinting: false,
+            free_page_reporting: false,
+        };
+        insert_balloon_device(&mut vmm, &mut cmdline, &mut event_manager, balloon);
+        assert!(refusal(&mut vmm, &params(full, "base", "memory")).contains("balloon"));
     }
 
     /// Restoring with `SharedMemfd` hands the handler the uffd and then the memfd, one memfd
