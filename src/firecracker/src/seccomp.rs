@@ -109,6 +109,7 @@ fn filter_thread_categories(map: BpfThreadMap) -> Result<BpfThreadMap, FilterErr
 
 #[cfg(test)]
 mod tests {
+    use std::os::fd::AsRawFd;
     use std::sync::Arc;
 
     use vmm::seccomp::BpfThreadMap;
@@ -328,6 +329,28 @@ mod tests {
         }
     }
 
+    /// The filters of this architecture, compiled from the source tree.
+    fn compiled_filters() -> BpfThreadMap {
+        let arch = std::env::consts::ARCH;
+        let compiled = TempFile::new().unwrap();
+        seccompiler::compile_bpf(
+            &format!(
+                "{}/../../resources/seccomp/{arch}-unknown-linux-musl.json",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+            arch,
+            compiled.as_path().to_str().unwrap(),
+            false,
+            false,
+        )
+        .unwrap();
+        let filters =
+            vmm::seccomp::deserialize_binary(std::fs::File::open(compiled.as_path()).unwrap())
+                .unwrap();
+        assert_eq!(filters.len(), 4);
+        filters
+    }
+
     /// How a child process ends that installs `filter` and makes `call`.
     fn status_under(filter: &vmm::seccomp::BpfProgram, call: impl Fn()) -> libc::c_int {
         // SAFETY: the child makes system calls only: it installs the filter, runs `call` and
@@ -356,23 +379,7 @@ mod tests {
     #[test]
     fn every_filter_lets_malloc_go_on_without_brk() {
         const PAGE: usize = 4096;
-        let arch = std::env::consts::ARCH;
-        let compiled = TempFile::new().unwrap();
-        seccompiler::compile_bpf(
-            &format!(
-                "{}/../../resources/seccomp/{arch}-unknown-linux-musl.json",
-                env!("CARGO_MANIFEST_DIR")
-            ),
-            arch,
-            compiled.as_path().to_str().unwrap(),
-            false,
-            false,
-        )
-        .unwrap();
-        let filters =
-            vmm::seccomp::deserialize_binary(std::fs::File::open(compiled.as_path()).unwrap())
-                .unwrap();
-        assert_eq!(filters.len(), 4);
+        let filters = compiled_filters();
 
         // SAFETY: a new anonymous mapping, valid arguments.
         let reserve = || unsafe {
@@ -404,6 +411,44 @@ mod tests {
             assert!(
                 libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
                 "{thread}: a page was made executable: wait status {status:#x}"
+            );
+        }
+    }
+
+    /// Since 1.2.6 musl's `pwrite` and `pwritev` call pwritev2 with RWF_NOAPPEND, and look at the
+    /// file's flags when the kernel refuses that. The filter of every thread that writes at an
+    /// offset lets both calls through, whichever musl the binary is linked with. No filter lets
+    /// pwritev2 through with another flag.
+    #[test]
+    fn every_filter_that_allows_pwrite_allows_what_musl_calls_for_it() {
+        const RWF_NOAPPEND: libc::c_int = 0x20;
+        let filters = compiled_filters();
+        let file = TempFile::new().unwrap();
+        let fd = file.as_file().as_raw_fd();
+        let byte = libc::iovec {
+            iov_base: std::ptr::from_ref(&0_u8).cast_mut().cast(),
+            iov_len: 1,
+        };
+        let write = |flags: libc::c_int| {
+            // SAFETY: one byte is read from `byte`, which outlives the call.
+            unsafe { libc::syscall(libc::SYS_pwritev2, fd, &byte, 1, 0, 0, flags) };
+        };
+        for thread in ["vmm", "vcpu", "blk_worker"] {
+            let status = status_under(&filters[thread], || {
+                write(RWF_NOAPPEND);
+                // SAFETY: the call takes no pointers.
+                unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            });
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "{thread}: pwrite's calls were not let through: wait status {status:#x}"
+            );
+        }
+        for (thread, filter) in &filters {
+            let status = status_under(filter, || write(RWF_NOAPPEND | libc::RWF_DSYNC));
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "{thread}: pwritev2 was let through with another flag: wait status {status:#x}"
             );
         }
     }
