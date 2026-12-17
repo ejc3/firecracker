@@ -327,4 +327,84 @@ mod tests {
             }
         }
     }
+
+    /// How a child process ends that installs `filter` and makes `call`.
+    fn status_under(filter: &vmm::seccomp::BpfProgram, call: impl Fn()) -> libc::c_int {
+        // SAFETY: the child makes system calls only: it installs the filter, runs `call` and
+        // leaves through exit_group, which every filter allows.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            if vmm::seccomp::apply_filter(filter).is_err() {
+                // SAFETY: exit_group takes no pointers.
+                unsafe { libc::_exit(3) };
+            }
+            call();
+            // SAFETY: as above.
+            unsafe { libc::_exit(0) };
+        }
+        let mut status = 0;
+        // SAFETY: `pid` is this process's child and `status` is writable.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        status
+    }
+
+    /// Every thread allocates, so every filter lets musl's malloc go on once `brk` has failed:
+    /// it then reserves pages with PROT_NONE and opens them one by one with mprotect, while it
+    /// holds its lock. A static-PIE binary gets there early, because its heap can lie right
+    /// below another mapping. No filter lets a page become executable.
+    #[test]
+    fn every_filter_lets_malloc_go_on_without_brk() {
+        const PAGE: usize = 4096;
+        let arch = std::env::consts::ARCH;
+        let compiled = TempFile::new().unwrap();
+        seccompiler::compile_bpf(
+            &format!(
+                "{}/../../resources/seccomp/{arch}-unknown-linux-musl.json",
+                env!("CARGO_MANIFEST_DIR")
+            ),
+            arch,
+            compiled.as_path().to_str().unwrap(),
+            false,
+            false,
+        )
+        .unwrap();
+        let filters =
+            vmm::seccomp::deserialize_binary(std::fs::File::open(compiled.as_path()).unwrap())
+                .unwrap();
+        assert_eq!(filters.len(), 4);
+
+        // SAFETY: a new anonymous mapping, valid arguments.
+        let reserve = || unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                512 * PAGE,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        let page = reserve();
+        assert_ne!(page, libc::MAP_FAILED);
+        let protect = |protection| {
+            // SAFETY: a page of this process that nothing else uses.
+            unsafe { libc::mprotect(page, PAGE, protection) };
+        };
+        for (thread, filter) in &filters {
+            let status = status_under(filter, || {
+                reserve();
+                protect(libc::PROT_READ | libc::PROT_WRITE);
+            });
+            assert!(
+                libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+                "{thread}: malloc's calls were not let through: wait status {status:#x}"
+            );
+            let status = status_under(filter, || protect(libc::PROT_READ | libc::PROT_EXEC));
+            assert!(
+                libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGSYS,
+                "{thread}: a page was made executable: wait status {status:#x}"
+            );
+        }
+    }
 }
