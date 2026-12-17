@@ -191,6 +191,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         track_dirty_pages,
         huge_pages,
         pcie_hotplug_ports,
+        prefault_memory,
         #[cfg(feature = "gdb")]
         gdb_socket_path,
     } = machine_config;
@@ -206,6 +207,7 @@ fn validate_supported_features(machine_config: &MachineConfig) -> Result<(), Enc
         (*track_dirty_pages, "track_dirty_pages"),
         (*huge_pages != HugePageConfig::None, "huge_pages"),
         (*pcie_hotplug_ports != 0, "pcie_hotplug_ports"),
+        (*prefault_memory, "prefault_memory"),
     ] {
         if present {
             return Err(EnclaveBuilderError::UnsupportedFeature(name));
@@ -733,6 +735,13 @@ mod tests {
                 "pcie_hotplug_ports",
                 MachineConfig {
                     pcie_hotplug_ports: 1,
+                    ..Default::default()
+                },
+            ),
+            (
+                "prefault_memory",
+                MachineConfig {
+                    prefault_memory: true,
                     ..Default::default()
                 },
             ),
