@@ -38,7 +38,8 @@ use super::EntryPoint;
 use crate::acpi::create_acpi_tables;
 use crate::arch::{BootProtocol, SYSTEM_MEM_SIZE, SYSTEM_MEM_START, arch_memory_regions_with_gap};
 use crate::cpu_config::templates::{CustomCpuTemplate, GuestConfigError};
-use crate::cpu_config::x86_64::{apply_template_to_cpuid, apply_template_to_msrs, cpuid::Cpuid};
+use crate::cpu_config::x86_64::cpuid::{Cpuid, baseline::apply_baseline};
+use crate::cpu_config::x86_64::{apply_template_to_cpuid, apply_template_to_msrs};
 use crate::device_manager::DeviceManager;
 use crate::initrd::InitrdConfig;
 use crate::logger::debug;
@@ -50,6 +51,7 @@ use crate::vstate::vcpu::KvmVcpuConfigureError;
 use crate::vstate::vm::KvmVm;
 use crate::{Vcpu, align_down};
 use kvm::Kvm;
+use kvm_bindings::CpuId;
 use layout::{
     CMDLINE_START, MMIO32_MEM_SIZE, MMIO32_MEM_START, MMIO64_MEM_SIZE, MMIO64_MEM_START,
     PCI_MMCONFIG_SIZE, PCI_MMCONFIG_START,
@@ -172,6 +174,17 @@ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Opti
     ))
 }
 
+/// The guest's CPUID, from what KVM supports: without what only a newer KVM offers
+/// ([`apply_baseline`]), and with the template's modifiers.
+fn guest_cpuid(
+    supported: &CpuId,
+    cpu_template: &CustomCpuTemplate,
+) -> Result<Cpuid, ConfigurationError> {
+    let mut cpuid = Cpuid::try_from(supported.clone()).map_err(GuestConfigError::from)?;
+    apply_baseline(&mut cpuid);
+    Ok(apply_template_to_cpuid(cpuid, cpu_template)?)
+}
+
 /// Configures the vCPUs for booting Linux.
 ///
 /// KVM determines support for CPUID-dependent MSRs from guest CPUID. Install
@@ -180,7 +193,7 @@ pub fn initrd_load_addr(guest_mem: &GuestMemoryMmap, initrd_size: usize) -> Opti
 ///
 /// CPU configuration follows this order:
 ///
-/// 1. Apply CPUID modifiers.
+/// 1. Construct the guest's CPUID ([`guest_cpuid`]).
 /// 2. Set each vCPU's normalized CPUID with `KVM_SET_CPUID2`.
 /// 3. Retrieve CPUID-dependent MSRs from vCPU 0 with `KVM_GET_MSRS`.
 /// 4. Apply MSR modifiers.
@@ -198,8 +211,7 @@ fn configure_vcpus_for_boot(
     entry_point: EntryPoint,
 ) -> Result<(), ConfigurationError> {
     // Phase 1: construct the shared, templated guest CPUID.
-    let cpuid = Cpuid::try_from(kvm.supported_cpuid.clone()).map_err(GuestConfigError::from)?;
-    let cpuid = apply_template_to_cpuid(cpuid, cpu_template)?;
+    let cpuid = guest_cpuid(&kvm.supported_cpuid, cpu_template)?;
 
     // Phase 2: set each normalized CPUID before reading CPUID-dependent MSRs.
     let configured_cpuids = vcpus
@@ -623,6 +635,7 @@ mod tests {
 
     use super::*;
     use crate::arch::x86_64::layout::FIRST_ADDR_PAST_32BITS;
+    use crate::cpu_config::x86_64::cpuid::{CpuidKey, CpuidTrait};
     use crate::test_utils::{arch_mem, single_region_mem};
     use crate::utils::mib_to_bytes;
     use crate::vstate::resources::ResourceAllocator;
@@ -725,6 +738,25 @@ mod tests {
         image[0x236..0x238].copy_from_slice(&xloadflags.to_le_bytes());
 
         image
+    }
+
+    #[test]
+    fn test_guest_cpuid_hides_what_a_newer_kvm_offers() {
+        const SHSTK: u32 = 1 << 7;
+        let ecx_of_leaf_7 = |supported: &CpuId| {
+            let cpuid = guest_cpuid(supported, &CustomCpuTemplate::default()).unwrap();
+            cpuid.get(&CpuidKey::subleaf(0x7, 0)).unwrap().result.ecx
+        };
+        let mut supported = Kvm::new(vec![]).unwrap().supported_cpuid;
+        let as_on_this_host = ecx_of_leaf_7(&supported);
+        supported
+            .as_mut_slice()
+            .iter_mut()
+            .find(|entry| entry.function == 0x7 && entry.index == 0)
+            .unwrap()
+            .ecx |= SHSTK;
+        assert_eq!(ecx_of_leaf_7(&supported), as_on_this_host);
+        assert_eq!(as_on_this_host & SHSTK, 0);
     }
 
     #[test]
