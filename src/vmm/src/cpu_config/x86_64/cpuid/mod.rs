@@ -38,6 +38,9 @@ use std::mem::{size_of, transmute};
 /// cpuid utility functions.
 pub mod common;
 
+/// The CPU features a guest may see.
+pub mod baseline;
+
 /// AMD CPUID specification handling.
 pub mod amd;
 pub use amd::AmdCpuid;
