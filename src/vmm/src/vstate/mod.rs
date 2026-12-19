@@ -13,6 +13,7 @@ pub mod memory;
 pub mod memory_slice;
 /// Allocation and mapping of guest memory before the guest runs.
 pub mod prefault;
+pub mod prefault_list;
 /// Resource manager for devices.
 pub mod resources;
 /// Module for saving the memory of a restored VM with the file it was restored from.

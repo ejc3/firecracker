@@ -178,6 +178,10 @@ pub struct LoadSnapshotParams {
     pub clock_realtime: bool,
     /// Selects the huge-page configuration to use for the restored microVM.
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// A list of the pages that the guest will soon touch, from an earlier restore of this
+    /// snapshot (`vstate::prefault_list` has its format). The pages that it will write are copied
+    /// before the load ends. A list that cannot be used is logged, and the load goes on.
+    pub prefault_list_path: Option<PathBuf>,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -222,6 +226,11 @@ pub struct LoadSnapshotConfig {
     /// Selects the huge-page configuration to use for the restored microVM.
     #[serde(default)]
     pub huge_pages: SnapshotLoadHugePageConfig,
+    /// A list of the pages that the guest will soon touch, from an earlier restore of this
+    /// snapshot (`vstate::prefault_list` has its format). The pages that it will write are copied
+    /// before the load ends. A list that cannot be used is logged, and the load goes on.
+    #[serde(default)]
+    pub prefault_list_path: Option<PathBuf>,
 }
 
 /// Stores the configuration used for managing snapshot memory.

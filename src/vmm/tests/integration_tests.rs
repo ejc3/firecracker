@@ -6,6 +6,7 @@
 use std::io::{Seek, SeekFrom};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -361,6 +362,7 @@ fn verify_load_snapshot(
     snapshot_file: TempFile,
     memory_file: TempFile,
     huge_pages: SnapshotLoadHugePageConfig,
+    prefault_list_path: Option<PathBuf>,
 ) {
     let expected_huge_pages = huge_pages.resolve(HugePageConfig::None);
     let mut event_manager = EventManager::new().unwrap();
@@ -390,6 +392,7 @@ fn verify_load_snapshot(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages,
+            prefault_list_path,
         }))
         .unwrap();
 
@@ -507,6 +510,7 @@ fn test_the_guest_counter_stands_still_from_the_pause_to_the_resume_of_a_clone()
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::default(),
+            prefault_list_path: None,
         }))
         .unwrap();
     let clone = preboot_api_controller.built_vmm.take().unwrap();
@@ -556,6 +560,7 @@ fn test_create_and_load_snapshot() {
                     snapshot_file,
                     memory_file,
                     SnapshotLoadHugePageConfig::Snapshot,
+                    None,
                 );
             }
         }
@@ -675,6 +680,7 @@ fn load_paused_microvm(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_list_path: None,
         }))
         .unwrap();
     preboot_controller.built_vmm.take().unwrap()
@@ -721,7 +727,32 @@ fn test_load_snapshot_huge_pages_override() {
         snapshot_file,
         memory_file,
         SnapshotLoadHugePageConfig::Transparent,
+        None,
     );
+}
+
+#[test]
+fn test_load_snapshot_with_a_prefault_list_and_without_the_file_it_names() {
+    let page = vmm::arch::host_page_size() as u64;
+    let list = TempFile::new().unwrap();
+    // The guest writes page 1.
+    let bytes = [
+        &vmm::vstate::prefault_list::MAGIC[..],
+        &[0; 32],
+        &1u64.to_le_bytes(),
+        &page.to_le_bytes(),
+        &page.to_le_bytes(),
+    ];
+    std::fs::write(list.as_path(), bytes.concat()).unwrap();
+    for path in [list.as_path(), std::path::Path::new("/no/such/list")] {
+        let (snapshot_file, memory_file) = verify_create_snapshot(false, false, false);
+        verify_load_snapshot(
+            snapshot_file,
+            memory_file,
+            SnapshotLoadHugePageConfig::Snapshot,
+            Some(path.to_path_buf()),
+        );
+    }
 }
 
 #[test]
@@ -753,6 +784,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
+            prefault_list_path: None,
         }))
         .unwrap_err();
 
@@ -829,6 +861,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         pmem_overrides: vec![],
         clock_realtime: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+        prefault_list_path: None,
     });
     let err = preboot_api_controller.handle_preboot_request(req);
     assert!(

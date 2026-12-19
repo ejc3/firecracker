@@ -72,18 +72,13 @@ fn retry_interrupted(mut call: impl FnMut() -> libc::c_int) -> io::Result<()> {
     }
 }
 
-/// Give every page of the chunk a writable host page. Its contents do not change.
-fn populate(chunk: Chunk) -> io::Result<()> {
+/// Give every page of `len` bytes of guest memory at `host` a writable host page. Its contents do
+/// not change.
+pub(super) fn populate(host: usize, len: usize) -> io::Result<()> {
     retry_interrupted(|| {
         // SAFETY: the range is guest memory that this process maps for the whole call, and
         // MADV_POPULATE_WRITE changes no contents.
-        unsafe {
-            libc::madvise(
-                chunk.host as *mut libc::c_void,
-                chunk.len,
-                libc::MADV_POPULATE_WRITE,
-            )
-        }
+        unsafe { libc::madvise(host as *mut libc::c_void, len, libc::MADV_POPULATE_WRITE) }
     })
 }
 
@@ -138,7 +133,7 @@ pub fn prefault(memory: &GuestMemoryMmap, vcpus: &[RawFd]) -> Prefaulted {
             let Some(&chunk) = chunks.get(next.fetch_add(1, Ordering::Relaxed)) else {
                 break;
             };
-            if let Err(err) = populate(chunk) {
+            if let Err(err) = populate(chunk.host, chunk.len) {
                 if populating.swap(false, Ordering::Relaxed) {
                     warn!("guest memory is not prefaulted any further: MADV_POPULATE_WRITE: {err}");
                 }
