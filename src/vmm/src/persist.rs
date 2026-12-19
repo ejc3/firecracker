@@ -51,7 +51,7 @@ use crate::vstate::memory::{
     self, BackingFileSystem, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking,
     MemoryError,
 };
-use crate::vstate::prefault_list;
+use crate::vstate::prefault_list::PrefaultList;
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
 use crate::{EventManager, Vmm, vstate};
@@ -631,15 +631,15 @@ pub fn restore_from_snapshot(
         )
         .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
     };
-    if let Some(path) = &params.prefault_list_path {
+    let prefault_list = params.prefault_list_path.as_ref().and_then(|path| {
         copy_prefault_list(
             path,
             &guest_memory,
             params.mem_backend.backend_type,
             vm_resources.machine_config.huge_pages,
             vcpu_count,
-        );
-    }
+        )
+    });
     builder::build_microvm_from_snapshot(
         instance_info,
         event_manager,
@@ -649,6 +649,7 @@ pub fn restore_from_snapshot(
         seccomp_filters,
         vm_resources,
         params.clock_realtime,
+        prefault_list.filter(|_| params.prefault_list_map),
     )
     .map_err(RestoreFromSnapshotError::Build)
 }
@@ -846,28 +847,36 @@ fn populate_write_set(guest_memory: &[GuestRegionMmap], path: &Path) {
     }
 }
 
-/// Copies the pages of the list at `path` that the guest will write, before it runs. Whatever
-/// keeps the list from being used is logged, and the guest takes those faults itself.
+/// Copies the pages of the list at `path` that the guest will write, before it runs, and returns
+/// the list. Whatever keeps the list from being used is logged, and the guest takes those faults
+/// itself.
 fn copy_prefault_list(
     path: &Path,
     guest_memory: &[GuestRegionMmap],
     backend: MemBackendType,
     huge_pages: HugePageConfig,
     threads: u16,
-) {
+) -> Option<PrefaultList> {
     // Only these two map a file privately. The list names runs of small pages.
     let has_own_copies = matches!(backend, MemBackendType::File | MemBackendType::UffdMinor)
         && !huge_pages.is_hugetlbfs();
     let outcome = if has_own_copies {
-        prefault_list::copy_written(guest_memory, path, usize::from(threads))
-            .map_err(|err| err.to_string())
+        let memory = guest_memory.iter().map(|region| region.size() as u64).sum();
+        PrefaultList::read(path, memory).map_err(|err| err.to_string())
     } else {
         Err(format!(
             "guest memory is not a private mapping of small pages ({backend:?}, {huge_pages:?})"
         ))
     };
-    if let Err(err) = outcome {
-        warn!("the prefault list at {} is not used: {err}", path.display());
+    match outcome {
+        Ok(list) => {
+            list.copy_written(guest_memory, usize::from(threads));
+            Some(list)
+        }
+        Err(err) => {
+            warn!("the prefault list at {} is not used: {err}", path.display());
+            None
+        }
     }
 }
 
@@ -1397,6 +1406,7 @@ mod tests {
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             prefault_list_path: None,
+            prefault_list_map: false,
         }
     }
 
@@ -1887,7 +1897,7 @@ mod tests {
         // Pages 4 and 5 are written.
         let list = TempFile::new().unwrap();
         let header = [
-            &prefault_list::MAGIC[..],
+            &crate::vstate::prefault_list::MAGIC[..],
             &[0; 32],
             &1u64.to_le_bytes(),
             &(4 * page as u64).to_le_bytes(),

@@ -392,6 +392,8 @@ fn verify_load_snapshot(
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages,
+            // Used only with a list.
+            prefault_list_map: true,
             prefault_list_path,
         }))
         .unwrap();
@@ -511,6 +513,7 @@ fn test_the_guest_counter_stands_still_from_the_pause_to_the_resume_of_a_clone()
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::default(),
             prefault_list_path: None,
+            prefault_list_map: false,
         }))
         .unwrap();
     let clone = preboot_api_controller.built_vmm.take().unwrap();
@@ -681,6 +684,7 @@ fn load_paused_microvm(
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
             prefault_list_path: None,
+            prefault_list_map: false,
         }))
         .unwrap();
     preboot_controller.built_vmm.take().unwrap()
@@ -785,6 +789,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Hugetlbfs2M,
             prefault_list_path: None,
+            prefault_list_map: false,
         }))
         .unwrap_err();
 
@@ -862,6 +867,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
         clock_realtime: false,
         huge_pages: SnapshotLoadHugePageConfig::Snapshot,
         prefault_list_path: None,
+        prefault_list_map: false,
     });
     let err = preboot_api_controller.handle_preboot_request(req);
     assert!(

@@ -2294,6 +2294,14 @@ definitions:
           load ends, so that the guest does not wait for each copy. Only for the `File`
           and `UffdMinor` memory backends without hugetlbfs pages. A list that cannot be
           used is logged and ignored.
+      prefault_list_map:
+        type: boolean
+        default: false
+        description:
+          With `prefault_list_path`, also enter all pages of the list, those that the guest
+          only reads too, in its stage-2 page tables before the load ends, so that its first
+          access to them does not leave the guest. x86_64 only. Without a list that can be
+          used it does nothing.
 
 
   TokenBucket:

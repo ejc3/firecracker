@@ -37,10 +37,10 @@ pub struct Prefaulted {
 
 /// One piece of guest memory: guest physical address, host address and length.
 #[derive(Debug, Clone, Copy)]
-struct Chunk {
-    gpa: u64,
-    host: usize,
-    len: usize,
+pub(super) struct Chunk {
+    pub(super) gpa: u64,
+    pub(super) host: usize,
+    pub(super) len: usize,
 }
 
 fn chunks(memory: &GuestMemoryMmap) -> Vec<Chunk> {
@@ -84,7 +84,7 @@ pub(super) fn populate(host: usize, len: usize) -> io::Result<()> {
 
 /// Enter the chunk in the stage-2 page tables.
 #[cfg(target_arch = "x86_64")]
-fn map(vcpu: RawFd, chunk: Chunk) -> io::Result<()> {
+pub(super) fn map(vcpu: RawFd, chunk: Chunk) -> io::Result<()> {
     use kvm_bindings::{KVMIO, kvm_pre_fault_memory};
     vmm_sys_util::ioctl_iowr_nr!(KVM_PRE_FAULT_MEMORY, KVMIO, 0xd5, kvm_pre_fault_memory);
 
@@ -111,7 +111,7 @@ fn map(vcpu: RawFd, chunk: Chunk) -> io::Result<()> {
 /// KVM has no such call on this architecture: the first access to a page still exits, but
 /// finds its host page.
 #[cfg(not(target_arch = "x86_64"))]
-fn map(_vcpu: RawFd, _chunk: Chunk) -> io::Result<()> {
+pub(super) fn map(_vcpu: RawFd, _chunk: Chunk) -> io::Result<()> {
     Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
 }
 

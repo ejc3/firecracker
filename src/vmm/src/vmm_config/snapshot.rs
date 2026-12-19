@@ -182,6 +182,9 @@ pub struct LoadSnapshotParams {
     /// snapshot (`vstate::prefault_list` has its format). The pages that it will write are copied
     /// before the load ends. A list that cannot be used is logged, and the load goes on.
     pub prefault_list_path: Option<PathBuf>,
+    /// Also enter all pages of the list in the guest's stage-2 page tables, so that its first
+    /// access to them does not leave the guest. x86_64 only.
+    pub prefault_list_map: bool,
 }
 
 /// Stores the configuration for loading a snapshot that is provided by the user.
@@ -231,6 +234,10 @@ pub struct LoadSnapshotConfig {
     /// before the load ends. A list that cannot be used is logged, and the load goes on.
     #[serde(default)]
     pub prefault_list_path: Option<PathBuf>,
+    /// Also enter all pages of the list in the guest's stage-2 page tables, so that its first
+    /// access to them does not leave the guest. x86_64 only.
+    #[serde(default)]
+    pub prefault_list_map: bool,
 }
 
 /// Stores the configuration used for managing snapshot memory.

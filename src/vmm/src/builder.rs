@@ -62,6 +62,7 @@ use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::snapshot::MemBackendType;
 use crate::vstate::kvm::{Kvm, KvmError};
 use crate::vstate::memory::GuestRegionMmap;
+use crate::vstate::prefault_list::PrefaultList;
 #[cfg(target_arch = "aarch64")]
 use crate::vstate::resources::ResourceAllocator;
 use crate::vstate::vcpu::VcpuError;
@@ -601,6 +602,7 @@ pub fn build_microvm_from_snapshot(
     seccomp_filters: &BpfThreadMap,
     vm_resources: &mut VmResources,
     clock_realtime: bool,
+    prefault_list: Option<PrefaultList>,
 ) -> Result<Arc<Mutex<Vmm>>, BuildMicrovmFromSnapshotError> {
     // Build Vmm.
     debug!("event_start: build microvm from snapshot");
@@ -728,6 +730,14 @@ pub fn build_microvm_from_snapshot(
             }
             RestoreKvmStateError::Vm(err) => BuildMicrovmFromSnapshotError::RestoreState(err),
         })?;
+
+    if let Some(list) = prefault_list {
+        let vcpu_fds: Vec<_> = vcpus
+            .iter()
+            .map(|vcpu| vcpu.kvm_vcpu.fd.as_raw_fd())
+            .collect();
+        list.map(kvm_vm.guest_memory(), &vcpu_fds);
+    }
 
     // Restore the boot source config paths.
     vm_resources.boot_source.config = microvm_state.vm_info.boot_source;
