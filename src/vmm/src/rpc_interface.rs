@@ -1486,6 +1486,7 @@ mod tests {
                 clock_realtime: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
                 prefault_list_path: None,
+                prefault_list_map: false,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(

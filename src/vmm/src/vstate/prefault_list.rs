@@ -7,6 +7,10 @@
 //! and the vCPU waits while the host copies the page. A list from an earlier restore of the same
 //! snapshot names those pages, and here they are copied in batches, by one thread per vCPU.
 //!
+//! The guest's first access to any page leaves the guest too, because KVM has not mapped the page
+//! for it yet. On x86_64 KVM can do that beforehand, for the pages that the guest only reads as
+//! well. That is a step of its own, after the vCPUs are restored.
+//!
 //! The list is a hint. Whatever is wrong with it or refused by the kernel is logged, and the
 //! guest takes the faults itself. It cannot change what the guest reads: only the kernel makes
 //! the copies.
@@ -23,20 +27,20 @@
 //! | 48 on | the entries: offset in the memory file and length, 8 bytes each |
 //!
 //! Entries are whole pages, ascending, and do not overlap. The lowest bit of an entry's offset
-//! says that the guest only reads those pages. They stay the file's, and nothing is done for
-//! them yet.
+//! says that the guest only reads those pages. They stay the file's.
 
+use std::os::fd::RawFd;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 use std::{io, thread};
 
-use vm_memory::GuestMemoryRegion;
+use vm_memory::{Address, GuestMemoryBackend, GuestMemoryRegion, MemoryRegionAddress};
 
 use crate::arch::host_page_size;
 use crate::logger::{info, warn};
-use crate::vstate::memory::GuestRegionMmap;
-use crate::vstate::prefault::populate;
+use crate::vstate::memory::{GuestMemoryMmap, GuestRegionMmap};
+use crate::vstate::prefault::{Chunk, map, populate};
 
 /// The first bytes of a list.
 pub const MAGIC: [u8; 8] = *b"FCVMPFL1";
@@ -78,23 +82,27 @@ pub enum PrefaultListError {
     },
 }
 
-/// What a list names, in bytes of the memory file.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct PrefaultList {
-    /// Offset and length of each run of pages that the guest writes.
-    written: Vec<(u64, u64)>,
-    /// The length of all runs that it only reads.
-    only_read: u64,
+/// A run of pages in the memory file, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Run {
+    offset: u64,
+    length: u64,
+    /// The guest writes to the pages. Otherwise it only reads them.
+    is_written: bool,
 }
 
-/// What [`copy_written`] did, in bytes.
+/// The pages that a restored guest will soon touch.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PrefaultList(Vec<Run>);
+
+/// What [`PrefaultList::copy_written`] or [`PrefaultList::map`] did, in bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Copied {
-    /// Guest memory that is now private to this VM.
-    pub copied: usize,
-    /// Listed as only read, and left to the guest.
-    pub only_read: u64,
-    /// Listed as written, but in no region of guest memory.
+pub struct Filled {
+    /// Guest memory that was copied or mapped.
+    pub done: usize,
+    /// What the list names for it.
+    pub listed: u64,
+    /// The part of `listed` that is in no region of guest memory.
     pub outside: u64,
 }
 
@@ -102,7 +110,11 @@ fn number(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(bytes.try_into().expect("8 bytes"))
 }
 
-fn parse(bytes: &[u8]) -> Result<PrefaultList, PrefaultListError> {
+fn sum<'a>(runs: impl IntoIterator<Item = &'a Run>) -> u64 {
+    runs.into_iter().map(|run| run.length).sum()
+}
+
+fn parse(bytes: &[u8]) -> Result<Vec<Run>, PrefaultListError> {
     if bytes.len() < HEADER || bytes[..MAGIC.len()] != MAGIC {
         return Err(PrefaultListError::Magic);
     }
@@ -115,7 +127,7 @@ fn parse(bytes: &[u8]) -> Result<PrefaultList, PrefaultListError> {
         });
     }
     let in_page = host_page_size() as u64 - 1;
-    let mut list = PrefaultList::default();
+    let mut runs = Vec::with_capacity(body.len() / ENTRY);
     let mut end = 0;
     for (index, entry) in body.chunks_exact(ENTRY).enumerate() {
         let (marked, length) = (number(&entry[..8]), number(&entry[8..]));
@@ -125,78 +137,62 @@ fn parse(bytes: &[u8]) -> Result<PrefaultList, PrefaultListError> {
             .checked_add(length)
             .filter(|_| is_in_order)
             .ok_or(PrefaultListError::Entry(index))?;
-        if marked & ONLY_READ == 0 {
-            list.written.push((offset, length));
-        } else {
-            list.only_read += length;
-        }
+        runs.push(Run {
+            offset,
+            length,
+            is_written: marked & ONLY_READ == 0,
+        });
     }
-    Ok(list)
+    Ok(runs)
 }
 
-fn read(path: &Path, memory: u64) -> Result<PrefaultList, PrefaultListError> {
-    let list = parse(&std::fs::read(path)?)?;
-    // The entries do not overlap, so this cannot overflow.
-    let written = list.written.iter().map(|(_, length)| length).sum();
-    if written > memory / MEMORY_FRACTION {
-        return Err(PrefaultListError::TooMuch { written, memory });
-    }
-    Ok(list)
-}
-
-/// The host address and length of each part of `runs` that `regions` map, cut into pieces.
-fn pieces(regions: &[GuestRegionMmap], runs: &[(u64, u64)]) -> Vec<(usize, usize)> {
+/// The parts of `runs` that `regions` map, cut into pieces.
+fn pieces<'a, R: GuestMemoryRegion + 'a>(
+    regions: impl Iterator<Item = &'a R>,
+    runs: &[Run],
+) -> Vec<Chunk> {
     let mut pieces = Vec::with_capacity(runs.len());
     for region in regions {
-        let Some(file_offset) = region.file_offset() else {
+        let (Some(file_offset), Ok(host)) = (
+            region.file_offset(),
+            region.get_host_address(MemoryRegionAddress(0)),
+        ) else {
             continue;
         };
         let start = file_offset.start();
         let end = start + region.len();
-        for &(offset, length) in runs {
-            let from = offset.max(start);
-            let to = (offset + length).min(end);
+        for run in runs {
+            let from = run.offset.max(start);
+            let to = (run.offset + run.length).min(end);
             if from >= to {
                 continue;
             }
             // Both are within the region, whose size is a usize.
-            let host = region.as_ptr() as usize + usize::try_from(from - start).unwrap();
+            let within = usize::try_from(from - start).unwrap();
             let len = usize::try_from(to - from).unwrap();
-            pieces.extend(
-                (0..len)
-                    .step_by(PIECE)
-                    .map(|at| (host + at, PIECE.min(len - at))),
-            );
+            pieces.extend((0..len).step_by(PIECE).map(|at| Chunk {
+                gpa: region.start_addr().raw_value() + (within + at) as u64,
+                host: host as usize + within + at,
+                len: PIECE.min(len - at),
+            }));
         }
     }
     pieces
 }
 
-/// Copies the pages that the list at `path` names as written into `regions`, with `threads`
-/// threads. `regions` have to map their file privately. In shared memory there is nothing to
-/// copy, and the pages would only be allocated.
-///
-/// Where a userfaultfd handler still watches the memory, a thread waits until the handler has
-/// answered or has given the memory to the kernel, as the guest would.
-///
-/// # Errors
-///
-/// When the list is not used at all. A copy that the kernel refuses is logged and ends the
-/// copying, and what was copied until then is returned.
-pub fn copy_written(
-    regions: &[GuestRegionMmap],
-    path: &Path,
-    threads: usize,
-) -> Result<Copied, PrefaultListError> {
-    let started = Instant::now();
-    let list = read(path, regions.iter().map(|region| region.len()).sum())?;
-    let pieces = pieces(regions, &list.written);
+/// Has one thread for each of `workers` do `work` on `pieces`, and returns for how many bytes that
+/// was done. The first error is logged as an end of `what`, and no thread goes on after it.
+fn in_batches<W: Copy + Send>(
+    pieces: &[Chunk],
+    workers: impl IntoIterator<Item = W>,
+    what: &str,
+    work: impl Fn(W, Chunk) -> io::Result<()> + Sync,
+) -> usize {
     let next = AtomicUsize::new(0);
-    let copied = AtomicUsize::new(0);
-    let is_copying = AtomicBool::new(true);
-
-    let work = || {
-        while is_copying.load(Ordering::Relaxed) {
+    let done = AtomicUsize::new(0);
+    let is_working = AtomicBool::new(true);
+    let run = |worker: W| {
+        while is_working.load(Ordering::Relaxed) {
             let from = next.fetch_add(BATCH, Ordering::Relaxed);
             let Some(batch) = pieces.get(from..pieces.len().min(from + BATCH)) else {
                 break;
@@ -204,53 +200,119 @@ pub fn copy_written(
             if batch.is_empty() {
                 break;
             }
-            for &(host, len) in batch {
-                if let Err(err) = populate(host, len) {
-                    if is_copying.swap(false, Ordering::Relaxed) {
-                        warn!("the prefault list is not copied any further: {err}");
+            for &piece in batch {
+                if let Err(err) = work(worker, piece) {
+                    if is_working.swap(false, Ordering::Relaxed) {
+                        warn!("the prefault list is not {what} any further: {err}");
                     }
                     return;
                 }
-                copied.fetch_add(len, Ordering::Relaxed);
+                done.fetch_add(piece.len, Ordering::Relaxed);
             }
         }
     };
+    let run = &run;
     thread::scope(|scope| {
-        for _ in 0..threads {
+        for worker in workers {
             let spawned = thread::Builder::new()
                 .name("fc_prefault".into())
-                .spawn_scoped(scope, work);
+                .spawn_scoped(scope, move || run(worker));
             if let Err(err) = spawned {
                 warn!("cannot start a prefault thread: {err}");
                 break;
             }
         }
     });
+    done.into_inner()
+}
 
-    let listed: usize = pieces.iter().map(|(_, len)| len).sum();
-    let written: u64 = list.written.iter().map(|(_, length)| length).sum();
-    let done = Copied {
-        copied: copied.into_inner(),
-        only_read: list.only_read,
-        outside: written - listed as u64,
+impl PrefaultList {
+    /// Reads the list at `path`, for a guest with `memory` bytes of memory.
+    ///
+    /// # Errors
+    ///
+    /// When no part of the list is to be used.
+    pub fn read(path: &Path, memory: u64) -> Result<Self, PrefaultListError> {
+        let runs = parse(&std::fs::read(path)?)?;
+        // The entries do not overlap, so this cannot overflow.
+        let written = sum(runs.iter().filter(|run| run.is_written));
+        if written > memory / MEMORY_FRACTION {
+            return Err(PrefaultListError::TooMuch { written, memory });
+        }
+        Ok(Self(runs))
+    }
+
+    /// Copies the pages that the list names as written into `regions`, with `threads` threads.
+    /// `regions` have to map their file privately. In shared memory there is nothing to copy, and
+    /// the pages would only be allocated.
+    ///
+    /// Where a userfaultfd handler still watches the memory, a thread waits until the handler has
+    /// answered or has given the memory to the kernel, as the guest would. A copy that the kernel
+    /// refuses is logged and ends the copying.
+    pub fn copy_written(&self, regions: &[GuestRegionMmap], threads: usize) -> Filled {
+        let written: Vec<Run> = self
+            .0
+            .iter()
+            .filter(|run| run.is_written)
+            .copied()
+            .collect();
+        let pieces = |runs: &[Run]| pieces(regions.iter().map(|region| &**region), runs);
+        fill(
+            "copied",
+            &written,
+            pieces,
+            (0..threads).map(|_| ()),
+            |(), piece| populate(piece.host, piece.len),
+        )
+    }
+
+    /// Enters all pages of the list in the stage-2 page tables of the guest with `memory`, with
+    /// one thread per vCPU. The host has a page for each already or takes it from the memory file,
+    /// so no memory becomes private to this VM.
+    ///
+    /// The vCPUs must be configured and must not run yet, and the written pages must have been
+    /// copied: a page of the file is entered read-only, and a write to it still leaves the guest.
+    /// The first error is logged and ends the mapping. KVM has the call on x86_64 only.
+    pub fn map(&self, memory: &GuestMemoryMmap, vcpus: &[RawFd]) -> Filled {
+        let pieces = |runs: &[Run]| pieces(memory.iter(), runs);
+        fill("mapped", &self.0, pieces, vcpus.iter().copied(), map)
+    }
+}
+
+/// Does `work` on the `pieces` of `runs` and logs what came of it.
+fn fill<W: Copy + Send>(
+    what: &str,
+    runs: &[Run],
+    pieces: impl Fn(&[Run]) -> Vec<Chunk>,
+    workers: impl ExactSizeIterator<Item = W>,
+    work: impl Fn(W, Chunk) -> io::Result<()> + Sync,
+) -> Filled {
+    let started = Instant::now();
+    let threads = workers.len();
+    let pieces = pieces(runs);
+    let listed = sum(runs);
+    let filled = Filled {
+        done: in_batches(&pieces, workers, what, work),
+        listed,
+        outside: listed - pieces.iter().map(|piece| piece.len as u64).sum::<u64>(),
     };
     info!(
-        "prefault list: copied {} of {} KiB in {} runs, {} threads, {} ms; {} KiB are only read, \
-         {} KiB are outside guest memory",
-        done.copied >> 10,
-        written >> 10,
-        list.written.len(),
+        "prefault list: {what} {} of {} KiB in {} runs, {} threads, {} ms; {} KiB are outside \
+         guest memory",
+        filled.done >> 10,
+        listed >> 10,
+        runs.len(),
         threads,
         started.elapsed().as_millis(),
-        done.only_read >> 10,
-        done.outside >> 10
+        filled.outside >> 10
     );
-    Ok(done)
+    filled
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs::File;
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
 
     use vm_memory::GuestAddress;
@@ -259,13 +321,14 @@ mod tests {
     use super::*;
     use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::memory::snapshot_file;
+    use crate::vstate::vm::tests::setup_vm;
 
     /// A list of `entries`: first page, number of pages, and whether the guest writes to them.
     fn list(entries: &[(u64, u64, bool)]) -> Vec<u8> {
         let page = host_page_size() as u64;
         let mut bytes = [&MAGIC[..], &[7; 32], &(entries.len() as u64).to_le_bytes()].concat();
         for &(first, pages, is_written) in entries {
-            bytes.extend((first * page | u64::from(!is_written)).to_le_bytes());
+            bytes.extend(((first * page) | u64::from(!is_written)).to_le_bytes());
             bytes.extend((pages * page).to_le_bytes());
         }
         bytes
@@ -297,21 +360,33 @@ mod tests {
         regions: &[GuestRegionMmap],
         bytes: &[u8],
         threads: usize,
-    ) -> Result<Copied, PrefaultListError> {
+    ) -> Result<Filled, PrefaultListError> {
+        let memory = regions.iter().map(|region| region.len()).sum();
+        Ok(read(bytes, memory)?.copy_written(regions, threads))
+    }
+
+    fn read(bytes: &[u8], memory: u64) -> Result<PrefaultList, PrefaultListError> {
         let file = TempFile::new().unwrap();
         file.as_file().write_all_at(bytes, 0).unwrap();
-        copy_written(regions, file.as_path(), threads)
+        PrefaultList::read(file.as_path(), memory)
     }
 
     /// The numbers of the pages in `regions` that are private to this process.
     fn own_pages(regions: &[GuestRegionMmap]) -> Vec<u64> {
+        own_pages_of(regions.iter().map(|region| &**region))
+    }
+
+    fn own_pages_of<'a, R: GuestMemoryRegion + 'a>(
+        regions: impl Iterator<Item = &'a R>,
+    ) -> Vec<u64> {
         let page = host_page_size() as u64;
         let pagemap = File::open("/proc/self/pagemap").unwrap();
         let mut own = Vec::new();
         for region in regions {
             for index in 0..region.len() / page {
                 let mut entry = [0; 8];
-                let at = (region.as_ptr() as u64 / page + index) * 8;
+                let host = region.get_host_address(MemoryRegionAddress(0)).unwrap();
+                let at = (host as u64 / page + index) * 8;
                 pagemap.read_exact_at(&mut entry, at).unwrap();
                 let entry = u64::from_ne_bytes(entry);
                 // Present, and not a page of a file.
@@ -334,9 +409,9 @@ mod tests {
 
         assert_eq!(
             copied,
-            Copied {
-                copied: 6 * page,
-                only_read: 5 * page as u64,
+            Filled {
+                done: 6 * page,
+                listed: 6 * page as u64,
                 outside: 0
             }
         );
@@ -375,7 +450,7 @@ mod tests {
             .iter()
             .flat_map(|&(first, pages, _)| first..first + pages)
             .collect();
-        assert_eq!(copied.copied, expected.len() * host_page_size());
+        assert_eq!(copied.done, expected.len() * host_page_size());
         assert_eq!(own_pages(&regions), expected);
     }
 
@@ -386,7 +461,7 @@ mod tests {
 
         let copied = copy(&regions, &list(&[(15, 3, true), (1 << 30, 1, true)]), 1).unwrap();
 
-        assert_eq!(copied.copied, page);
+        assert_eq!(copied.done, page);
         assert_eq!(copied.outside, 3 * page as u64);
         assert_eq!(own_pages(&regions), [15]);
     }
@@ -452,7 +527,51 @@ mod tests {
         let entries = [(1, 1, true), (2, 1, true), (3, 1, true)];
         let copied = copy(&regions, &list(&entries), 1).unwrap();
 
-        assert_eq!(copied.copied, page);
+        assert_eq!(copied.done, page);
         assert_eq!(own_pages(&regions), [1]);
+    }
+
+    #[test]
+    fn test_all_listed_pages_are_mapped_and_the_read_ones_stay_pages_of_the_file() {
+        let page = host_page_size();
+        let (regions, _file) = memory(64);
+        let bytes = list(&[(3, 2, true), (8, 4, false), (30, 4, true), (40, 1, false)]);
+        let list = read(&bytes, 64 * page as u64).unwrap();
+        list.copy_written(&regions, 1);
+        let mut vm = setup_vm();
+        vm.register_dram_memory_regions(regions).unwrap();
+        let vcpus = vm.create_vcpus(2).unwrap();
+        let vcpu_fds: Vec<_> = vcpus
+            .iter()
+            .map(|vcpu| vcpu.kvm_vcpu.fd.as_raw_fd())
+            .collect();
+
+        let mapped = list.map(vm.guest_memory(), &vcpu_fds);
+
+        // KVM_CAP_PRE_FAULT_MEMORY
+        let can_map = cfg!(target_arch = "x86_64") && vm.kvm().fd.check_extension_raw(236) > 0;
+        assert_eq!(
+            mapped,
+            Filled {
+                done: if can_map { 11 * page } else { 0 },
+                listed: 11 * page as u64,
+                outside: 0
+            }
+        );
+        let own = own_pages_of(vm.guest_memory().iter());
+        assert_eq!(own, [3, 4, 30, 31, 32, 33]);
+    }
+
+    #[test]
+    fn test_a_mapping_that_kvm_refuses_is_no_error() {
+        let (regions, _file) = memory(16);
+        let mut vm = setup_vm();
+        vm.register_dram_memory_regions(regions).unwrap();
+        let not_a_vcpu = File::open("/dev/null").unwrap();
+        let list = read(&list(&[(1, 1, false)]), 16 * host_page_size() as u64).unwrap();
+
+        let mapped = list.map(vm.guest_memory(), &[not_a_vcpu.as_raw_fd()]);
+
+        assert_eq!(mapped.done, 0);
     }
 }

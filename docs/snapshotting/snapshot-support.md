@@ -561,6 +561,12 @@ and ignored, and so is a copy that the kernel refuses. The copied pages count as
 written by the guest in a `Diff` snapshot that is taken without dirty page
 tracking.
 
+With `prefault_list_map` set, the load also enters all listed pages in the
+guest's stage-2 page tables (`KVM_PRE_FAULT_MEMORY`, x86_64 only), so that the
+guest's first access to them does not leave the guest. Pages that the guest only
+reads stay pages of the memory file, so they cost no memory. A mapping that the
+kernel refuses is logged, and the load goes on.
+
 When relying on the OS to handle page faults, the command below is also
 accepted. Note that `mem_file_path` field is currently under the deprecation
 policy. `mem_file_path` and `mem_backend` are mutually exclusive, therefore
