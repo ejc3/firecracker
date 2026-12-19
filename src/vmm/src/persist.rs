@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use crate::utils::Version;
 use serde::{Deserialize, Serialize};
 use userfaultfd::{FeatureFlags, Uffd, UffdBuilder};
+use vm_memory::GuestMemoryBackend;
 use vmm_sys_util::sock_ctrl_msg::ScmSocket;
 
 #[cfg(target_arch = "aarch64")]
@@ -154,6 +155,10 @@ pub enum MicrovmStateError {
 pub enum CreateSnapshotError {
     /// Cannot take absent pages from base_mem_file_path: {0}
     Base(String),
+    /// Exactly one of mem_file_path and mem_map_path is required, and base_mem_file_path only with mem_file_path
+    MemoryPaths,
+    /// Cannot perform {0} on the file for the memory map: {1}
+    MemoryMap(&'static str, io::Error),
     /// Cannot get dirty bitmap: {0}
     DirtyBitmap(#[from] VmError),
     /// Cannot write memory file: {0}
@@ -203,8 +208,13 @@ pub fn create_snapshot(
 ) -> Result<(), CreateSnapshotError> {
     vmm.can_snapshot(params.snapshot_type)
         .map_err(CreateSnapshotError::MicrovmState)?;
-    if let Some(base) = &params.base_mem_file_path {
-        check_base(vmm, params, base)?;
+    if params.mem_file_path.is_some() == params.mem_map_path.is_some()
+        || (params.mem_map_path.is_some() && params.base_mem_file_path.is_some())
+    {
+        return Err(CreateSnapshotError::MemoryPaths);
+    }
+    if let (Some(base), Some(mem_file_path)) = (&params.base_mem_file_path, &params.mem_file_path) {
+        check_base(vmm, params.snapshot_type, mem_file_path, base)?;
     }
 
     let microvm_state = vmm
@@ -226,14 +236,25 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
-    match &params.base_mem_file_path {
-        Some(base) => kvm_vm.snapshot_memory_from_base(
-            &params.mem_file_path,
-            base,
+    if let Some(mem_map_path) = &params.mem_map_path {
+        // After the state, since saving a device can write to guest memory.
+        let regions = kvm_vm.guest_memory().iter().map(|region| &region.inner);
+        return write_memory_map(
+            &Handshake::new(regions, vm_info.huge_pages),
+            mem_map_path,
             params.sync_snapshot_files,
-        )?,
+        );
+    }
+    let mem_file_path = params
+        .mem_file_path
+        .as_ref()
+        .ok_or(CreateSnapshotError::MemoryPaths)?;
+    match &params.base_mem_file_path {
+        Some(base) => {
+            kvm_vm.snapshot_memory_from_base(mem_file_path, base, params.sync_snapshot_files)?
+        }
         None => kvm_vm.snapshot_memory_to_path(
-            &params.mem_file_path,
+            mem_file_path,
             params.snapshot_type,
             params.sync_snapshot_files,
         )?,
@@ -244,18 +265,35 @@ pub fn create_snapshot(
     Ok(())
 }
 
+/// Writes the regions of guest memory to the new file at `path`.
+fn write_memory_map(
+    memory: &Handshake,
+    path: &Path,
+    sync_snapshot_files: bool,
+) -> Result<(), CreateSnapshotError> {
+    let failed = |what| move |err| CreateSnapshotError::MemoryMap(what, err);
+    let mut file = File::create_new(path).map_err(failed("create"))?;
+    serde_json::to_writer(&mut file, &memory.regions)
+        .map_err(|err| failed("write")(io::Error::from(err)))?;
+    if sync_snapshot_files {
+        file.sync_all().map_err(failed("sync_all"))?;
+    }
+    Ok(())
+}
+
 /// Refuses a base where a page that is not in memory can hold something else than the base's
 /// bytes, before anything is written.
 fn check_base(
     vmm: &Vmm,
-    params: &CreateSnapshotParams,
+    snapshot_type: SnapshotType,
+    mem_file_path: &Path,
     base: &Path,
 ) -> Result<(), CreateSnapshotError> {
     let mut has_balloon = false;
     vmm.device_manager.for_each_virtio_device(|device_type, _| {
         has_balloon |= device_type == VirtioDeviceType::Balloon;
     });
-    let refusal = if params.snapshot_type != SnapshotType::Full {
+    let refusal = if snapshot_type != SnapshotType::Full {
         Some("the snapshot is not a full one".to_string())
     } else if has_balloon {
         // The guest may have given a page back, which then reads as zeros.
@@ -263,7 +301,7 @@ fn check_base(
     } else {
         vmm.vm
             .as_kvm()
-            .and_then(|vm| vm.refuses_base(&params.mem_file_path, base))
+            .and_then(|vm| vm.refuses_base(mem_file_path, base))
     };
     match refusal {
         Some(why) => Err(CreateSnapshotError::Base(why)),
@@ -1497,7 +1535,8 @@ mod tests {
         let mut params = CreateSnapshotParams {
             snapshot_type: SnapshotType::Diff,
             snapshot_path: snapshot_file.as_path().to_path_buf(),
-            mem_file_path: mem_file.as_path().to_path_buf(),
+            mem_file_path: Some(mem_file.as_path().to_path_buf()),
+            mem_map_path: None,
             sync_snapshot_files: false,
             base_mem_file_path: None,
         };
@@ -1515,16 +1554,74 @@ mod tests {
 
         // A failed Full snapshot does not count
         params.snapshot_type = SnapshotType::Full;
-        params.mem_file_path = "/nonexistent/mem".into();
+        params.mem_file_path = Some("/nonexistent/mem".into());
         create_snapshot(&mut vmm, &vm_info, &params).unwrap_err();
         params.snapshot_type = SnapshotType::Diff;
-        params.mem_file_path = mem_file.as_path().to_path_buf();
+        params.mem_file_path = Some(mem_file.as_path().to_path_buf());
         assert!(diff_rejected(&mut vmm, &params));
 
         params.snapshot_type = SnapshotType::Full;
         create_snapshot(&mut vmm, &vm_info, &params).unwrap();
         params.snapshot_type = SnapshotType::Diff;
         create_snapshot(&mut vmm, &vm_info, &params).unwrap();
+    }
+
+    #[test]
+    fn test_the_state_alone_comes_with_the_places_of_guest_memory() {
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let path = |name: &str| dir.as_path().join(name);
+        let mut vmm = default_vmm();
+        vmm.instance_info.state = crate::vmm_config::instance_info::VmState::Paused;
+        let vm_info = VmInfo::from(&vmm);
+        let params =
+            |memory: Option<&str>, map: Option<&str>, base: Option<&str>| CreateSnapshotParams {
+                snapshot_type: SnapshotType::Full,
+                snapshot_path: path("state"),
+                mem_file_path: memory.map(path),
+                mem_map_path: map.map(path),
+                sync_snapshot_files: true,
+                base_mem_file_path: base.map(path),
+            };
+        for (memory, map, base) in [
+            (None, None, None),
+            (Some("memory"), Some("map"), None),
+            (None, Some("map"), Some("base")),
+        ] {
+            assert!(matches!(
+                create_snapshot(&mut vmm, &vm_info, &params(memory, map, base)),
+                Err(CreateSnapshotError::MemoryPaths)
+            ));
+        }
+        assert!(!path("state").exists() && !path("map").exists());
+
+        let memory = vmm.vm.as_kvm().unwrap().guest_memory().clone();
+        memory
+            .write_slice(b"in guest memory", GuestAddress(4096))
+            .unwrap();
+        create_snapshot(&mut vmm, &vm_info, &params(None, Some("map"), None)).unwrap();
+        assert!(std::fs::metadata(path("state")).unwrap().len() > 0);
+        let map = std::fs::read(path("map")).unwrap();
+        let regions: Vec<crate::mem_backend::GuestRegionMapping> =
+            serde_json::from_slice(&map).unwrap();
+        let size: usize = regions.iter().map(|region| region.size).sum();
+        assert_eq!(size as u64, crate::mem_size_mib(&memory) << 20);
+        // The first region of a test VM begins at guest address 0.
+        assert_eq!(regions[0].offset, 0);
+        let mut found = [0; 15];
+        std::os::unix::fs::FileExt::read_exact_at(
+            &File::open("/proc/self/mem").unwrap(),
+            &mut found,
+            regions[0].base_host_virt_addr + 4096,
+        )
+        .unwrap();
+        assert_eq!(&found, b"in guest memory");
+
+        // A map that is there is not taken for this one.
+        let again = create_snapshot(&mut vmm, &vm_info, &params(None, Some("map"), None));
+        assert!(matches!(
+            again,
+            Err(CreateSnapshotError::MemoryMap("create", _))
+        ));
     }
 
     #[test]
@@ -1541,7 +1638,8 @@ mod tests {
         let params = |snapshot_type, base: &str, memory: &str| CreateSnapshotParams {
             snapshot_type,
             snapshot_path: path("state"),
-            mem_file_path: path(memory),
+            mem_file_path: Some(path(memory)),
+            mem_map_path: None,
             sync_snapshot_files: false,
             base_mem_file_path: Some(path(base)),
         };

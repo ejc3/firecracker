@@ -330,6 +330,19 @@ no balloon device: a page the guest gave back is not in memory either, and reads
 as zeros. Firecracker cannot check that the file is the right one. A wrong base
 gives a snapshot with wrong memory.
 
+#### Saving the microVM state without its memory
+
+With `mem_map_path` in place of `mem_file_path` the request saves the microVM
+state alone. The new file at that path then says where guest memory is in the
+Firecracker process: the JSON array that a page fault handler gets, with
+`base_host_virt_addr`, `size` and `offset` of each region. `offset` is where the
+region would be in a memory file. The caller reads the memory itself, from
+`/proc/<pid>/mem`, before it resumes the microVM. It has to read
+`/proc/<pid>/pagemap` first: a page that is neither present nor swapped out was
+never populated, and a read of it is a fault that the page fault handler answers.
+Nothing is marked clean, so a diff snapshot created later has the same pages
+that it would have had.
+
 #### Creating diff snapshots
 
 For creating a diff snapshot, you should use the same API command, but with

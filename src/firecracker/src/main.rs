@@ -58,17 +58,17 @@ const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
 // dirty tracking takes the written pages from /proc/self/pagemap, `block-queues` that a drive
 // takes `num_queues`, which puts its queues on worker threads of their own, `save-base` that
 // `/snapshot/create` takes `base_mem_file_path`, `disk-arrival` that a drive's requests wait for
-// the pieces of a file that is still arriving, and `prefault` that `/machine-config` takes
-// `prefault_memory`.
+// the pieces of a file that is still arriving, `prefault` that `/machine-config` takes
+// `prefault_memory`, and `mem-map` that `/snapshot/create` takes `mem_map_path`.
 const FIRECRACKER_VERSION: &str = if cfg!(feature = "fuzzing") {
     concat!(
         env!("CARGO_PKG_VERSION"),
-        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.fuzzing"
+        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.fuzzing"
     )
 } else {
     concat!(
         env!("CARGO_PKG_VERSION"),
-        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault"
+        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map"
     )
 };
 const MMDS_CONTENT_ARG: &str = "metadata";
