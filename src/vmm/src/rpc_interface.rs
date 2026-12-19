@@ -1383,7 +1383,8 @@ mod tests {
             CreateSnapshotParams {
                 snapshot_type: SnapshotType::Full,
                 snapshot_path: PathBuf::new(),
-                mem_file_path: PathBuf::new(),
+                mem_file_path: Some(PathBuf::new()),
+                mem_map_path: None,
                 sync_snapshot_files: true,
                 base_mem_file_path: None,
             },
