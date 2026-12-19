@@ -7,8 +7,12 @@
 //! newer KVM offers then keeps the snapshot from starting on an older one: with SHSTK in CPUID,
 //! which KVM of Linux 7.1 offers, a guest kernel sets `IA32_XSS`, and KVM of Linux 6.16 refuses that
 //! MSR's value. So a guest gets the features that KVM of [Linux 6.16][caps] offers and no later
-//! one, and a snapshot starts on hosts with either kernel. The host CPU still has to have the
-//! features.
+//! one, and a snapshot starts on hosts with either kernel.
+//!
+//! The host CPU still has to have the features. A program picks its instructions when it starts, so
+//! one that was saved on a newer CPU can meet an instruction that an older one lacks, and nothing
+//! refuses the restore. AMD hosts with Zen 5 and Zen 4 are often in one pool, so an AMD guest also
+//! gets none of the instructions that Zen 5 added ([`ZEN5`]).
 //!
 //! [caps]: https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git/tree/arch/x86/kvm/cpuid.c?h=v6.16.1
 
@@ -41,10 +45,26 @@ const BASELINE: [(u32, u32, [u32; 4]); 11] = [
     (0x8000_0022, 0, [0x1, ALL, 0, 0]),
 ];
 
-/// Clears every feature that is not in the [`BASELINE`]. A leaf that `cpuid` lacks stays absent.
+/// The instructions that Zen 5 has and Zen 4 lacks, which are what GCC's `znver5` adds to its
+/// `znver4`: the masks that clear them.
+const ZEN5: [(u32, u32, [u32; 4]); 3] = [
+    // MOVDIRI (ECX[27]), MOVDIR64B (ECX[28]) and AVX512_VP2INTERSECT (EDX[8]).
+    (0x7, 0, [ALL, ALL, !(1 << 27 | 1 << 28), !(1 << 8)]),
+    // AVX_VNNI (EAX[4]).
+    (0x7, 1, [!(1 << 4), ALL, ALL, ALL]),
+    // PREFETCHI (EAX[20]).
+    (0x8000_0021, 0, [!(1 << 20), ALL, ALL, ALL]),
+];
+
+/// Clears every feature that is not in the [`BASELINE`], and for an AMD guest those of [`ZEN5`]. A
+/// leaf that `cpuid` lacks stays absent.
 pub fn apply_baseline(cpuid: &mut Cpuid) {
-    for (leaf, subleaf, [eax, ebx, ecx, edx]) in BASELINE {
-        if let Some(entry) = cpuid.get_mut(&CpuidKey::subleaf(leaf, subleaf)) {
+    let zen5: &[_] = match cpuid {
+        Cpuid::Amd(_) => &ZEN5,
+        Cpuid::Intel(_) => &[],
+    };
+    for (leaf, subleaf, [eax, ebx, ecx, edx]) in BASELINE.iter().chain(zen5) {
+        if let Some(entry) = cpuid.get_mut(&CpuidKey::subleaf(*leaf, *subleaf)) {
             entry.result.eax &= eax;
             entry.result.ebx &= ebx;
             entry.result.ecx &= ecx;
@@ -58,21 +78,24 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::cpu_config::x86_64::cpuid::{AmdCpuid, CpuidEntry, CpuidRegisters, KvmCpuidFlags};
+    use crate::cpu_config::x86_64::cpuid::{
+        AmdCpuid, CpuidEntry, CpuidRegisters, IntelCpuid, KvmCpuidFlags,
+    };
+
+    fn entry(leaf: u32, subleaf: u32, [eax, ebx, ecx, edx]: [u32; 4]) -> (CpuidKey, CpuidEntry) {
+        (
+            CpuidKey::subleaf(leaf, subleaf),
+            CpuidEntry {
+                flags: KvmCpuidFlags::SIGNIFICANT_INDEX,
+                result: CpuidRegisters { eax, ebx, ecx, edx },
+            },
+        )
+    }
 
     /// What a KVM newer than the baseline adds is gone, what the baseline has stays, and no leaf
     /// is made up.
     #[test]
     fn a_feature_of_a_newer_kvm_is_hidden() {
-        let entry = |leaf, subleaf, [eax, ebx, ecx, edx]: [u32; 4]| {
-            (
-                CpuidKey::subleaf(leaf, subleaf),
-                CpuidEntry {
-                    flags: KvmCpuidFlags::SIGNIFICANT_INDEX,
-                    result: CpuidRegisters { eax, ebx, ecx, edx },
-                },
-            )
-        };
         let (ospke, shstk, vaes) = (1 << 4, 1 << 7, 1 << 9);
         let (fsrm, ibt) = (1 << 4, 1 << 20);
         let (cet_user, cet_kernel) = (1 << 11, 1 << 12);
@@ -93,5 +116,38 @@ mod tests {
             entry(0x4000_0000, 0, [1, 2, 3, 4]),
         ])));
         assert_eq!(cpuid, expected);
+    }
+
+    /// An AMD guest does not see the instructions that Zen 5 added, and an Intel guest keeps them.
+    #[test]
+    fn what_zen_5_added_is_hidden_from_an_amd_guest() {
+        let (movdiri, movdir64b, vp2intersect) = (1 << 27, 1 << 28, 1 << 8);
+        let (avx_vnni, avx512_bf16, prefetchi, autoibrs) = (1 << 4, 1 << 5, 1 << 20, 1 << 8);
+        let (vaes, fsrm) = (1 << 9, 1 << 4);
+        let leaves = |added: bool| {
+            let on = |bits: u32| if added { bits } else { 0 };
+            BTreeMap::from([
+                entry(
+                    0x7,
+                    0,
+                    [
+                        1,
+                        0,
+                        vaes | on(movdiri | movdir64b),
+                        fsrm | on(vp2intersect),
+                    ],
+                ),
+                entry(0x7, 1, [avx512_bf16 | on(avx_vnni), 0, 0, 0]),
+                entry(0x8000_0021, 0, [autoibrs | on(prefetchi), 0, 0, 0]),
+            ])
+        };
+        let mut amd = Cpuid::Amd(AmdCpuid(leaves(true)));
+        let mut intel = Cpuid::Intel(IntelCpuid(leaves(true)));
+
+        apply_baseline(&mut amd);
+        apply_baseline(&mut intel);
+
+        assert_eq!(amd, Cpuid::Amd(AmdCpuid(leaves(false))));
+        assert_eq!(intel, Cpuid::Intel(IntelCpuid(leaves(true))));
     }
 }
