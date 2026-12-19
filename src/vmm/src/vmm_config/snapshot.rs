@@ -56,8 +56,15 @@ pub struct CreateSnapshotParams {
     pub snapshot_type: SnapshotType,
     /// Path to the file that will contain the microVM state.
     pub snapshot_path: PathBuf,
-    /// Path to the file that will contain the guest memory.
-    pub mem_file_path: PathBuf,
+    /// Path to the file that will contain the guest memory. This or `mem_map_path` is required,
+    /// not both.
+    #[serde(default)]
+    pub mem_file_path: Option<PathBuf>,
+    /// Save the microVM state alone, and write to this new file where guest memory is in this
+    /// process, as the JSON that a userfaultfd handler gets. The caller reads the memory from the
+    /// paused process. Pages stay dirty, as nothing here has saved them.
+    #[serde(default)]
+    pub mem_map_path: Option<PathBuf>,
     /// Whether to fsync the snapshot state and guest memory files.
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
