@@ -51,6 +51,7 @@ use crate::vstate::memory::{
     self, BackingFileSystem, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking,
     MemoryError,
 };
+use crate::vstate::prefault_list;
 use crate::vstate::vcpu::{VcpuSendEventError, VcpuState};
 use crate::vstate::vm::{VmError, VmState};
 use crate::{EventManager, Vmm, vstate};
@@ -630,6 +631,15 @@ pub fn restore_from_snapshot(
         )
         .map_err(RestoreFromSnapshotGuestMemoryError::Uffd)?,
     };
+    if let Some(path) = &params.prefault_list_path {
+        copy_prefault_list(
+            path,
+            &guest_memory,
+            params.mem_backend.backend_type,
+            vm_resources.machine_config.huge_pages,
+            vcpu_count,
+        );
+    }
     builder::build_microvm_from_snapshot(
         instance_info,
         event_manager,
@@ -833,6 +843,31 @@ fn populate_write_set(guest_memory: &[GuestRegionMmap], path: &Path) {
             "did not populate the write set at {}: {err}",
             path.display()
         ),
+    }
+}
+
+/// Copies the pages of the list at `path` that the guest will write, before it runs. Whatever
+/// keeps the list from being used is logged, and the guest takes those faults itself.
+fn copy_prefault_list(
+    path: &Path,
+    guest_memory: &[GuestRegionMmap],
+    backend: MemBackendType,
+    huge_pages: HugePageConfig,
+    threads: u16,
+) {
+    // Only these two map a file privately. The list names runs of small pages.
+    let has_own_copies = matches!(backend, MemBackendType::File | MemBackendType::UffdMinor)
+        && !huge_pages.is_hugetlbfs();
+    let outcome = if has_own_copies {
+        prefault_list::copy_written(guest_memory, path, usize::from(threads))
+            .map_err(|err| err.to_string())
+    } else {
+        Err(format!(
+            "guest memory is not a private mapping of small pages ({backend:?}, {huge_pages:?})"
+        ))
+    };
+    if let Err(err) = outcome {
+        warn!("the prefault list at {} is not used: {err}", path.display());
     }
 }
 
@@ -1361,6 +1396,7 @@ mod tests {
             pmem_overrides: vec![],
             clock_realtime: false,
             huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+            prefault_list_path: None,
         }
     }
 
@@ -1822,6 +1858,74 @@ mod tests {
             );
             std::thread::yield_now();
         }
+    }
+
+    /// A handler can put pages of its own into the guest's private mapping before it gives the
+    /// memory to the kernel. A page that it put in stays, also when the prefault list names it.
+    #[test]
+    fn test_a_prefault_list_waits_for_the_handler_and_keeps_its_pages() {
+        let page = crate::arch::host_page_size();
+        let mem_state = GuestMemoryState {
+            regions: vec![GuestMemoryRegionState {
+                base_address: 0,
+                size: 16 * page,
+                region_type: GuestRegionType::Dram,
+                plugged: vec![true],
+            }],
+        };
+        let backing = memory::test_utils::test_memfd(16 * page, false, 0x5a);
+        let guest_memory =
+            map_uffd_minor_backing(backing, &mem_state, false, HugePageConfig::None).unwrap();
+        let uffd = UffdBuilder::new()
+            .require_features(uffd_minor_required_features(HugePageConfig::None))
+            .close_on_exec(true)
+            .non_blocking(false)
+            .user_mode_only(false)
+            .create()
+            .unwrap();
+        register_uffd_minor_regions(&uffd, &guest_memory).unwrap();
+        // Pages 4 and 5 are written.
+        let list = TempFile::new().unwrap();
+        let header = [
+            &prefault_list::MAGIC[..],
+            &[0; 32],
+            &1u64.to_le_bytes(),
+            &(4 * page as u64).to_le_bytes(),
+            &(2 * page as u64).to_le_bytes(),
+        ];
+        std::fs::write(list.as_path(), header.concat()).unwrap();
+        let host = guest_memory[0].as_ptr() as usize;
+
+        std::thread::scope(|scope| {
+            let handler = scope.spawn(|| {
+                // The copy waits for an answer to its first page.
+                let event = uffd.read_event().unwrap().unwrap();
+                assert!(matches!(event, userfaultfd::Event::Pagefault { .. }));
+                let own = vec![0xa5u8; page];
+                // SAFETY: page 5 is in guest memory, and `own` is a page long.
+                unsafe {
+                    uffd.copy(own.as_ptr().cast(), (host + 5 * page) as *mut _, page, true)
+                        .unwrap();
+                }
+                uffd.unregister(host as *mut _, 16 * page).unwrap();
+                uffd.wake(host as *mut _, 16 * page).unwrap();
+            });
+            copy_prefault_list(
+                list.as_path(),
+                &guest_memory,
+                MemBackendType::UffdMinor,
+                HugePageConfig::None,
+                1,
+            );
+            handler.join().unwrap();
+        });
+
+        let mut pages = vec![0u8; 2 * page];
+        guest_memory[0]
+            .read_slice(&mut pages, MemoryRegionAddress(4 * page as u64))
+            .unwrap();
+        assert!(pages[..page].iter().all(|byte| *byte == 0x5a));
+        assert!(pages[page..].iter().all(|byte| *byte == 0xa5));
     }
 
     #[test]

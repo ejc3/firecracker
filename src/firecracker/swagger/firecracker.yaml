@@ -2286,6 +2286,14 @@ definitions:
           memory-mapping behavior. Explicit hugetlbfs (`2M`) pages require the
           `Uffd` or `SharedMemfd` memory backend. With either of them, the
           effectiveness of transparent huge pages may be limited.
+      prefault_list_path:
+        type: string
+        description:
+          Path to a list of the pages that the guest will soon touch, from an earlier
+          restore of this snapshot. The pages that it will write are copied before the
+          load ends, so that the guest does not wait for each copy. Only for the `File`
+          and `UffdMinor` memory backends without hugetlbfs pages. A list that cannot be
+          used is logged and ignored.
 
 
   TokenBucket:

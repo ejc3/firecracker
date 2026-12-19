@@ -548,6 +548,19 @@ hugetlbfs file for `2M` and a shmem file, such as a memfd, otherwise.
 Firecracker rejects a backing file that does not match. With any UFFD backend,
 the effectiveness of transparent huge pages may be limited.
 
+The `prefault_list_path` field names a file that lists the pages that the guest
+will soon touch, as an earlier restore of the same snapshot has shown them. With
+the `File` and `UffdMinor` backends each first write of the guest to a page
+leaves the guest, and the vCPU waits while the host copies the page. The load
+copies the listed pages that the guest will write before it ends, with one
+thread per vCPU. The format is described in
+[`prefault_list.rs`](../../src/vmm/src/vstate/prefault_list.rs). The list is a
+hint: one that is damaged, that has the guest write to more than a quarter of
+its memory, or that comes with another backend or with hugetlbfs pages is logged
+and ignored, and so is a copy that the kernel refuses. The copied pages count as
+written by the guest in a `Diff` snapshot that is taken without dirty page
+tracking.
+
 When relying on the OS to handle page faults, the command below is also
 accepted. Note that `mem_file_path` field is currently under the deprecation
 policy. `mem_file_path` and `mem_backend` are mutually exclusive, therefore

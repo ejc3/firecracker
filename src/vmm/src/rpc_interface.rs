@@ -1485,6 +1485,7 @@ mod tests {
                 pmem_overrides: vec![],
                 clock_realtime: false,
                 huge_pages: SnapshotLoadHugePageConfig::Snapshot,
+                prefault_list_path: None,
             },
         )));
         check_unsupported(runtime_request(VmmAction::SetEntropyDevice(
