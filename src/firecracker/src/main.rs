@@ -27,11 +27,9 @@ use utils::arg_parser::{ArgParser, Argument};
 use utils::validators::validate_instance_id;
 use vmm::arch::host_page_size;
 use vmm::builder::StartMicrovmError;
-#[cfg(feature = "fuzzing")]
-use vmm::logger::warn_unrestricted;
 use vmm::logger::{
     LOGGER, LoggerConfig, METRICS, ProcessTimeReporter, StoreMetric, debug, error_unrestricted,
-    info_unrestricted,
+    info_unrestricted, warn_unrestricted,
 };
 use vmm::persist::SNAPSHOT_VERSION;
 use vmm::resources::VmResources;
@@ -372,6 +370,10 @@ fn main_exec() -> Result<(), MainError> {
          security-critical randomness and relaxes error handling. DO NOT use in production."
     );
 
+    if let Err(err) = use_global_futex_hash() {
+        warn_unrestricted!("Could not switch to the global futex hash: {err}");
+    }
+
     register_signal_handlers().map_err(MainError::RegisterSignalHandlers)?;
 
     #[cfg(target_arch = "aarch64")]
@@ -579,6 +581,30 @@ fn resize_fdtable() -> Result<(), ResizeFdTableError> {
     }
 
     Ok(())
+}
+
+// linux/prctl.h, Linux 6.16 and later.
+const PR_FUTEX_HASH: libc::c_int = 78;
+const PR_FUTEX_HASH_SET_SLOTS: libc::c_ulong = 1;
+
+/// Keep this process, while it has one thread, on the kernel's global futex hash.
+///
+/// Otherwise Linux gives it a hash of its own once it has threads. Replacing that hash as threads
+/// are added holds the address space for some RCU grace periods, and the last reference may then
+/// be dropped by a kernel worker, which destroys one VM at a time. On a 96-CPU host (Linux 7.3.8,
+/// 200 VM starts/s) that was 4 VMs in 10, and the VMs not yet destroyed grew by 80 a second. With
+/// this call they stayed at 10 to 40. A kernel without the call answers EINVAL and has no such
+/// hash.
+fn use_global_futex_hash() -> io::Result<()> {
+    let (slots, flags): (libc::c_ulong, libc::c_ulong) = (0, 0);
+    // SAFETY: The call takes integers only.
+    if unsafe { libc::prctl(PR_FUTEX_HASH, PR_FUTEX_HASH_SET_SLOTS, slots, flags, 0) } == 0 {
+        return Ok(());
+    }
+    match io::Error::last_os_error() {
+        err if err.raw_os_error() == Some(libc::EINVAL) => Ok(()),
+        err => Err(err),
+    }
 }
 
 /// Enable SSBD mitigation through `prctl`.
