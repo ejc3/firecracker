@@ -562,8 +562,8 @@ written by the guest in a `Diff` snapshot that is taken without dirty page
 tracking.
 
 With `prefault_list_map` set, the load also enters all listed pages in the
-guest's stage-2 page tables (`KVM_PRE_FAULT_MEMORY`, x86_64 only), so that the
-guest's first access to them does not leave the guest. Pages that the guest only
+guest's stage-2 page tables (`KVM_PRE_FAULT_MEMORY`: Linux 6.11 on x86_64, 7.4
+on aarch64), so that the guest's first access to them does not leave the guest. Pages that the guest only
 reads stay pages of the memory file, so they cost no memory. A mapping that the
 kernel refuses is logged, and the load goes on.
 

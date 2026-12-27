@@ -106,7 +106,8 @@ the guest starts. One host thread per vCPU allocates guest memory with
 - The microVM uses all of its memory on the host from the start.
 - `InstanceStart` returns after the memory is prefaulted, so it takes longer the
   larger the guest is.
-- `KVM_PRE_FAULT_MEMORY` needs an x86_64 host with Linux 6.11 or later.
+- `KVM_PRE_FAULT_MEMORY` needs Linux 6.11 or later on x86_64 and 7.4 or later on
+  aarch64.
   Elsewhere the pages are allocated, and the first access to each still exits.
 - With `track_dirty_pages` KVM write-protects the pages it maps, so the first
   write to each still exits.

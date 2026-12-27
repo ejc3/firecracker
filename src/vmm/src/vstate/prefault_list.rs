@@ -8,8 +8,8 @@
 //! snapshot names those pages, and here they are copied in batches, by one thread per vCPU.
 //!
 //! The guest's first access to any page leaves the guest too, because KVM has not mapped the page
-//! for it yet. On x86_64 KVM can do that beforehand, for the pages that the guest only reads as
-//! well. That is a step of its own, after the vCPUs are restored.
+//! for it yet. KVM can do that beforehand, for the pages that the guest only reads as well.
+//! That is a step of its own, after the vCPUs are restored.
 //!
 //! The list is a hint. Whatever is wrong with it or refused by the kernel is logged, and the
 //! guest takes the faults itself. It cannot change what the guest reads: only the kernel makes
@@ -272,7 +272,7 @@ impl PrefaultList {
     ///
     /// The vCPUs must be configured and must not run yet, and the written pages must have been
     /// copied: a page of the file is entered read-only, and a write to it still leaves the guest.
-    /// The first error is logged and ends the mapping. KVM has the call on x86_64 only.
+    /// The first error is logged and ends the mapping. A kernel without the call maps nothing.
     pub fn map(&self, memory: &GuestMemoryMmap, vcpus: &[RawFd]) -> Filled {
         let pieces = |runs: &[Run]| pieces(memory.iter(), runs);
         fill("mapped", &self.0, pieces, vcpus.iter().copied(), map)
@@ -549,7 +549,7 @@ mod tests {
         let mapped = list.map(vm.guest_memory(), &vcpu_fds);
 
         // KVM_CAP_PRE_FAULT_MEMORY
-        let can_map = cfg!(target_arch = "x86_64") && vm.kvm().fd.check_extension_raw(236) > 0;
+        let can_map = vm.kvm().fd.check_extension_raw(236) > 0;
         assert_eq!(
             mapped,
             Filled {

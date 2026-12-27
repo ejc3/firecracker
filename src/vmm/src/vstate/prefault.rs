@@ -7,8 +7,8 @@
 //! stage-2 fault, the host allocates and clears a page, and the guest resumes. A guest that
 //! touches all of its memory pays one such exit per 4 KiB page wherever the host has no free
 //! 2 MiB blocks to answer with. Here the same work is done in the host, in batches, by one
-//! thread per vCPU: `madvise(MADV_POPULATE_WRITE)` allocates the pages and, on x86_64,
-//! `KVM_PRE_FAULT_MEMORY` enters them in the stage-2 page tables.
+//! thread per vCPU: `madvise(MADV_POPULATE_WRITE)` allocates the pages and
+//! `KVM_PRE_FAULT_MEMORY` enters them in the stage-2 page tables, where the host kernel has it.
 //!
 //! The order matters. `KVM_PRE_FAULT_MEMORY` acts as a read fault, so on memory with no page
 //! it would map the shared zero page read-only and leave every first write to exit.
@@ -82,8 +82,8 @@ pub(super) fn populate(host: usize, len: usize) -> io::Result<()> {
     })
 }
 
-/// Enter the chunk in the stage-2 page tables.
-#[cfg(target_arch = "x86_64")]
+/// Enter the chunk in the stage-2 page tables. A kernel without the call answers with an error: the
+/// first access to a page still exits then, but finds its host page.
 pub(super) fn map(vcpu: RawFd, chunk: Chunk) -> io::Result<()> {
     use kvm_bindings::{KVMIO, kvm_pre_fault_memory};
     vmm_sys_util::ioctl_iowr_nr!(KVM_PRE_FAULT_MEMORY, KVMIO, 0xd5, kvm_pre_fault_memory);
@@ -106,13 +106,6 @@ pub(super) fn map(vcpu: RawFd, chunk: Chunk) -> io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// KVM has no such call on this architecture: the first access to a page still exits, but
-/// finds its host page.
-#[cfg(not(target_arch = "x86_64"))]
-pub(super) fn map(_vcpu: RawFd, _chunk: Chunk) -> io::Result<()> {
-    Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
 }
 
 /// Allocate all DRAM of the guest and map it into the guest, with one thread per vCPU.
@@ -221,7 +214,7 @@ mod tests {
         assert_eq!(done.populated, size);
         assert_eq!(resident_pages(memory), size / 4096);
         // KVM_CAP_PRE_FAULT_MEMORY
-        let can_map = cfg!(target_arch = "x86_64") && vm.kvm().fd.check_extension_raw(236) > 0;
+        let can_map = vm.kvm().fd.check_extension_raw(236) > 0;
         assert_eq!(done.mapped, if can_map { size } else { 0 });
         let mut contents = [0u8; 6];
         memory
