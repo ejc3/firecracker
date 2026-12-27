@@ -237,6 +237,20 @@ pub fn create_snapshot(
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
 
+    // Without what was written by a device whose writes are not tracked, the memory copied ahead
+    // of this snapshot is not the guest's.
+    let copied_ahead_to = params
+        .mem_file_path
+        .as_deref()
+        .filter(|_| params.base_mem_file_path.is_none() && vmm.can_create_diff_snapshots);
+    if let Some(finished) = kvm_vm.finish_copy_ahead(
+        copied_ahead_to,
+        params.snapshot_type,
+        params.sync_snapshot_files,
+    ) {
+        return finished;
+    }
+
     if let Some(mem_map_path) = &params.mem_map_path {
         // After the state, since saving a device can write to guest memory.
         let regions = kvm_vm.guest_memory().iter().map(|region| &region.inner);

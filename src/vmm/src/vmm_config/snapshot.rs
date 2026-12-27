@@ -76,6 +76,18 @@ pub struct CreateSnapshotParams {
     pub base_mem_file_path: Option<PathBuf>,
 }
 
+/// What to copy ahead of a snapshot, while the microVM runs.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopyAheadParams {
+    /// The type of the snapshot that will be created.
+    #[serde(default = "SnapshotType::default")]
+    pub snapshot_type: SnapshotType,
+    /// The `mem_file_path` of the snapshot that will be created: a new or empty file, or for a
+    /// Diff also one that holds the guest memory of the last snapshot.
+    pub mem_file_path: PathBuf,
+}
+
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].
 fn default_sync_snapshot_files() -> bool {
     true

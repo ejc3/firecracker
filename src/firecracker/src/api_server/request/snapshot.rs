@@ -5,8 +5,8 @@ use serde::de::Error as DeserializeError;
 use vmm::logger::{IncMetric, METRICS};
 use vmm::rpc_interface::VmmAction;
 use vmm::vmm_config::snapshot::{
-    CreateSnapshotParams, LoadSnapshotConfig, LoadSnapshotParams, MemBackendConfig, MemBackendType,
-    Vm, VmState,
+    CopyAheadParams, CreateSnapshotParams, LoadSnapshotConfig, LoadSnapshotParams,
+    MemBackendConfig, MemBackendType, Vm, VmState,
 };
 
 use super::super::parsed_request::{ParsedRequest, RequestError};
@@ -31,6 +31,9 @@ pub(crate) fn parse_put_snapshot(
         Some(request_type) => match request_type {
             "create" => parse_put_snapshot_create(body),
             "load" => parse_put_snapshot_load(body),
+            "copy-ahead" => Ok(ParsedRequest::new_sync(VmmAction::StartCopyAhead(
+                serde_json::from_slice::<CopyAheadParams>(body.raw())?,
+            ))),
             _ => Err(RequestError::InvalidPathMethod(
                 format!("/snapshot/{}", request_type),
                 Method::Put,
@@ -653,6 +656,18 @@ mod tests {
              `snapshot_path` at line 6 column 9."
         );
         parse_put_snapshot(&Body::new(body), Some("invalid")).unwrap_err();
+
+        let body = r#"{ "snapshot_type": "Diff", "mem_file_path": "bar" }"#;
+        assert_eq!(
+            vmm_action_from_request(
+                parse_put_snapshot(&Body::new(body), Some("copy-ahead")).unwrap()
+            ),
+            VmmAction::StartCopyAhead(CopyAheadParams {
+                snapshot_type: SnapshotType::Diff,
+                mem_file_path: PathBuf::from("bar"),
+            })
+        );
+        parse_put_snapshot(&Body::new("{}"), Some("copy-ahead")).unwrap_err();
         parse_put_snapshot(&Body::new(body), None).unwrap_err();
     }
 

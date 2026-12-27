@@ -41,6 +41,11 @@ pub fn set_nv2_enabled(enabled: bool) {
     NV2_ENABLED.store(enabled, Ordering::SeqCst);
 }
 
+/// Whether --enable-nv2 was passed.
+pub fn nv2_enabled() -> bool {
+    NV2_ENABLED.load(Ordering::SeqCst)
+}
+
 /// Issue a full system data synchronization barrier on ARM64 when NV2 is enabled.
 ///
 /// Under nested virtualization (FEAT_NV2), the guest's writes to the virtqueue

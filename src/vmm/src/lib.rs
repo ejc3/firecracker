@@ -149,7 +149,7 @@ use crate::devices::virtio::mem::{VIRTIO_MEM_DEV_ID, VirtioMemError, VirtioMemSt
 use crate::devices::virtio::net::Net;
 use crate::devices::virtio::pmem::device::Pmem;
 use crate::devices::virtio::rng::Entropy;
-use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend};
+use crate::devices::virtio::vsock::{Vsock, VsockUnixBackend, nv2_enabled};
 use crate::logger::{METRICS, MetricsError, log_dev_preview_warning};
 use crate::mmds::data_store::Mmds;
 use crate::nitro_enclave::enclave_vm::EnclaveVm;
@@ -164,12 +164,13 @@ use crate::vmm_config::device_passthrough::DevicePassthroughConfig;
 use crate::vmm_config::enclave::EnclaveConfig;
 use crate::vmm_config::entropy::EntropyDeviceConfig;
 use crate::vmm_config::instance_info::{InstanceInfo, VmState};
-use crate::vmm_config::machine_config::MachineConfig;
+use crate::vmm_config::machine_config::{HugePageConfig, MachineConfig};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfig;
 use crate::vmm_config::net::NetworkInterfaceConfig;
-use crate::vmm_config::snapshot::SnapshotType;
+use crate::vmm_config::snapshot::{CopyAheadParams, SnapshotType};
 use crate::vmm_config::vsock::VsockDeviceConfig;
+use crate::vstate::copy_ahead::{CopyAheadError, CopyAheadStatus};
 pub use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{GuestMemoryMmap, GuestMemoryRegion};
 #[cfg(target_arch = "aarch64")]
@@ -490,8 +491,8 @@ impl Vmm {
         self.vm.as_enclave().map(EnclaveVm::config)
     }
 
-    /// Check if the VMM can be snapshotted
-    pub fn can_snapshot(&self, snapshot_type: SnapshotType) -> Result<(), MicrovmStateError> {
+    /// Whether the kind of VM and its devices can be snapshotted.
+    fn supports_snapshot(&self) -> Result<(), MicrovmStateError> {
         if self.vm.as_kvm().is_none() {
             return Err(MicrovmStateError::NotAllowed(
                 "snapshot requires KVM".into(),
@@ -527,6 +528,13 @@ impl Vmm {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Check if the VMM can be snapshotted
+    pub fn can_snapshot(&self, snapshot_type: SnapshotType) -> Result<(), MicrovmStateError> {
+        self.supports_snapshot()?;
+
         if self.instance_info.state != VmState::Paused {
             return Err(MicrovmStateError::NotAllowed(
                 "snapshot requires a paused microVM".into(),
@@ -542,6 +550,46 @@ impl Vmm {
         }
 
         Ok(())
+    }
+
+    /// Starts to copy guest memory to a snapshot's memory file while the microVM runs.
+    pub fn start_copy_ahead(&self, params: &CopyAheadParams) -> Result<(), CopyAheadError> {
+        let refuse = |why: &str| Err(CopyAheadError::Refused(why.to_string()));
+        self.supports_snapshot()
+            .map_err(|err| CopyAheadError::Refused(err.to_string()))?;
+        let Some(kvm_vm) = self.vm.as_kvm() else {
+            return refuse("the microVM does not run on KVM");
+        };
+        if self.instance_info.state != VmState::Running {
+            return refuse("the microVM is not running");
+        }
+        if !self.can_create_diff_snapshots {
+            return refuse(
+                "a passthrough or vhost-user device was plugged in since the last full snapshot",
+            );
+        }
+        if self.machine_config.huge_pages != HugePageConfig::None {
+            return refuse("guest memory is on huge pages");
+        }
+        if nv2_enabled() {
+            return refuse("nested virtualization is enabled");
+        }
+        kvm_vm.start_copy_ahead(&params.mem_file_path, params.snapshot_type)
+    }
+
+    /// Where that copy is.
+    pub fn copy_ahead_status(&self) -> Result<CopyAheadStatus, CopyAheadError> {
+        self.vm
+            .as_kvm()
+            .map(|kvm_vm| kvm_vm.copy_ahead_status())
+            .ok_or_else(|| CopyAheadError::Refused("the microVM does not run on KVM".to_string()))
+    }
+
+    /// Ends that copy, if there is one. The next snapshot is as if it had never been.
+    pub fn cancel_copy_ahead(&self) {
+        if let Some(kvm_vm) = self.vm.as_kvm() {
+            kvm_vm.cancel_copy_ahead();
+        }
     }
 
     /// Sends a resume command to the vCPUs.
@@ -1024,6 +1072,17 @@ impl MutEventSubscriber for Vmm {
             return;
         }
 
+        if let Vm::Kvm(kvm_vm) = &self.vm
+            && source == kvm_vm.copy_ahead_evt().as_raw_fd()
+        {
+            // The event loop does not run while the microVM is paused. If it did, this would resume
+            // the vCPUs, so the event waits.
+            if self.instance_info.state == VmState::Running {
+                kvm_vm.copy_ahead_round_ended();
+            }
+            return;
+        }
+
         match &self.vm {
             Vm::Kvm(kvm_vm) => {
                 if source == kvm_vm.vcpus_exit_evt().as_raw_fd() && event_set == EventSet::IN {
@@ -1086,6 +1145,9 @@ impl MutEventSubscriber for Vmm {
             Vm::Kvm(kvm_vm) => {
                 if let Err(err) = ops.add(Events::new(kvm_vm.vcpus_exit_evt(), EventSet::IN)) {
                     error!("Failed to register vmm exit event: {}", err);
+                }
+                if let Err(err) = ops.add(Events::new(kvm_vm.copy_ahead_evt(), EventSet::IN)) {
+                    error!("Failed to register the copy ahead event: {}", err);
                 }
             }
             Vm::Enclave(enclave_vm) => {

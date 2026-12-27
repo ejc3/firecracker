@@ -45,9 +45,12 @@ use crate::vmm_config::net::{
 };
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfig};
 use crate::vmm_config::serial::SerialConfig;
-use crate::vmm_config::snapshot::{CreateSnapshotParams, LoadSnapshotParams, SnapshotType};
+use crate::vmm_config::snapshot::{
+    CopyAheadParams, CreateSnapshotParams, LoadSnapshotParams, SnapshotType,
+};
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, HotplugDeviceConfig, RateLimiterUpdate};
+use crate::vstate::copy_ahead::{CopyAheadError, CopyAheadStatus};
 
 /// This enum represents the public interface of the VMM. Each action contains various
 /// bits of information (ids, paths, etc.).
@@ -67,6 +70,12 @@ pub enum VmmAction {
     /// Create a snapshot using as input the `CreateSnapshotParams`. This action can only be called
     /// after the microVM has booted and only when the microVM is in `Paused` state.
     CreateSnapshot(CreateSnapshotParams),
+    /// Copy guest memory to a snapshot's memory file while the microVM runs.
+    StartCopyAhead(CopyAheadParams),
+    /// Get the state of that copy.
+    GetCopyAhead,
+    /// Cancel that copy.
+    CancelCopyAhead,
     /// Get the balloon device configuration.
     GetBalloonConfig,
     /// Get the ballon device latest statistics.
@@ -181,6 +190,8 @@ pub enum VmmActionError {
     BootSource(#[from] BootSourceConfigError),
     /// Create snapshot error: {0}
     CreateSnapshot(#[from] CreateSnapshotError),
+    /// {0}
+    CopyAhead(#[from] CopyAheadError),
     /// Configure CPU error: {0}
     ConfigureCpu(#[from] GuestConfigError),
     /// Drive config error: {0}
@@ -272,6 +283,8 @@ pub enum VmmData {
     VirtioMemStatus(VirtioMemStatus),
     /// The status of the virtio-balloon hinting run
     HintingStatus(HintingStatus),
+    /// The state of the copy ahead of a snapshot
+    CopyAhead(CopyAheadStatus),
 }
 
 fn mmds_patch_data(
@@ -540,6 +553,9 @@ impl<'a> PrebootApiController<'a> {
             SetMemoryHotplugDevice(config) => self.set_memory_hotplug_device(config),
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
+            | StartCopyAhead(_)
+            | GetCopyAhead
+            | CancelCopyAhead
             | FlushMetrics
             | Pause
             | Resume
@@ -797,6 +813,23 @@ impl RuntimeApiController {
         match request {
             // Supported operations allowed post-boot.
             CreateSnapshot(snapshot_create_cfg) => self.create_snapshot(&snapshot_create_cfg),
+            StartCopyAhead(params) => {
+                self.vmm
+                    .lock()
+                    .expect("Poisoned lock")
+                    .start_copy_ahead(&params)?;
+                Ok(VmmData::Empty)
+            }
+            GetCopyAhead => Ok(VmmData::CopyAhead(
+                self.vmm
+                    .lock()
+                    .expect("Poisoned lock")
+                    .copy_ahead_status()?,
+            )),
+            CancelCopyAhead => {
+                self.vmm.lock().expect("Poisoned lock").cancel_copy_ahead();
+                Ok(VmmData::Empty)
+            }
             FlushMetrics => self.flush_metrics(),
             GetBalloonConfig => self
                 .vmm
@@ -1353,6 +1386,14 @@ mod tests {
         check_unsupported(preboot_request(VmmAction::Pause));
         check_unsupported(preboot_request(VmmAction::Resume));
         check_unsupported(preboot_request(VmmAction::GetBalloonStats));
+        check_unsupported(preboot_request(VmmAction::GetCopyAhead));
+        check_unsupported(preboot_request(VmmAction::CancelCopyAhead));
+        check_unsupported(preboot_request(VmmAction::StartCopyAhead(
+            CopyAheadParams {
+                snapshot_type: SnapshotType::Full,
+                mem_file_path: PathBuf::new(),
+            },
+        )));
         check_unsupported(preboot_request(VmmAction::UpdateBalloon(
             BalloonUpdateConfig { amount_mib: 0 },
         )));

@@ -98,6 +98,9 @@ impl TryFrom<&Request> for ParsedRequest {
             (Method::Get, "hotplug", None) if path_tokens.next() == Some("memory") => {
                 parse_get_memory_hotplug()
             }
+            (Method::Get, "snapshot", None) if path_tokens.next() == Some("copy-ahead") => {
+                Ok(ParsedRequest::new_sync(VmmAction::GetCopyAhead))
+            }
             (Method::Get, _, Some(_)) => method_to_error(Method::Get),
             (Method::Put, "actions", Some(body)) => parse_put_actions(body),
             (Method::Put, "balloon", Some(body)) => parse_put_balloon(body),
@@ -148,6 +151,9 @@ impl TryFrom<&Request> for ParsedRequest {
             }
             (Method::Delete, "device-passthrough", body) => {
                 parse_unplug_passthrough_device(path_tokens.next(), body)
+            }
+            (Method::Delete, "snapshot", None) if path_tokens.next() == Some("copy-ahead") => {
+                Ok(ParsedRequest::new_sync(VmmAction::CancelCopyAhead))
             }
             (method, unknown_uri, _) => Err(RequestError::InvalidPathMethod(
                 unknown_uri.to_string(),
@@ -214,6 +220,7 @@ impl ParsedRequest {
                 }
                 VmmData::BalloonStats(stats) => Self::success_response_with_data(stats),
                 VmmData::VirtioMemStatus(data) => Self::success_response_with_data(data),
+                VmmData::CopyAhead(status) => Self::success_response_with_data(status),
                 VmmData::HintingStatus(hinting_status) => {
                     Self::success_response_with_data(hinting_status)
                 }
@@ -629,6 +636,9 @@ pub mod tests {
                 VmmData::HintingStatus(status) => {
                     http_response(&serde_json::to_string(status).unwrap(), 200)
                 }
+                VmmData::CopyAhead(status) => {
+                    http_response(&serde_json::to_string(status).unwrap(), 200)
+                }
                 VmmData::Empty => http_response("", 204),
                 VmmData::EnclaveConfiguration(cfg) => {
                     http_response(&serde_json::to_string(cfg).unwrap(), 200)
@@ -960,6 +970,26 @@ pub mod tests {
         connection.try_read().unwrap();
         let req = connection.pop_parsed_request().unwrap();
         ParsedRequest::try_from(&req).unwrap();
+    }
+
+    #[test]
+    fn test_try_from_get_and_delete_copy_ahead() {
+        for (method, action) in [
+            ("GET", VmmAction::GetCopyAhead),
+            ("DELETE", VmmAction::CancelCopyAhead),
+        ] {
+            let (mut sender, receiver) = UnixStream::pair().unwrap();
+            let mut connection = HttpConnection::new(receiver);
+            sender
+                .write_all(http_request(method, "/snapshot/copy-ahead", None).as_bytes())
+                .unwrap();
+            connection.try_read().unwrap();
+            let req = connection.pop_parsed_request().unwrap();
+            assert_eq!(
+                ParsedRequest::try_from(&req).unwrap(),
+                ParsedRequest::new_sync(action)
+            );
+        }
     }
 
     #[test]

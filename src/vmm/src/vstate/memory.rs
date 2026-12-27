@@ -1006,7 +1006,7 @@ impl<'a> GuestMemorySlot<'a> {
     /// runs of clean pages between written ones are written with them.
     // Inlined into a large caller, this per-page loop runs out of registers and slows down.
     #[inline(never)]
-    fn dump_dirty<T: WriteVolatile + std::io::Seek>(
+    pub(super) fn dump_dirty<T: WriteVolatile + std::io::Seek>(
         &self,
         writer: &mut T,
         dirty_bitmap: Option<&[u64]>,
@@ -1126,7 +1126,7 @@ impl<'a> GuestMemorySlot<'a> {
     /// pages between them is paged in and scanned on its own. That is correct only for anonymous
     /// memory whose missing pages no userfaultfd handler supplies, where such a page reads as
     /// zeros.
-    fn dump_nonzero<T: WriteVolatile + std::io::Seek>(
+    pub(super) fn dump_nonzero<T: WriteVolatile + std::io::Seek>(
         &self,
         writer: &mut T,
         absent_pages: AbsentPages,

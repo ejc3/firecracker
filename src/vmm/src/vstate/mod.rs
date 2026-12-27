@@ -3,6 +3,8 @@
 
 /// Module with the implementation of a Bus that can hold devices.
 pub mod bus;
+/// Copying guest memory to a snapshot's file while the VM runs.
+pub mod copy_ahead;
 /// VM interrupts implementation.
 pub mod interrupts;
 /// Module with Kvm implementation.
