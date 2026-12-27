@@ -1006,6 +1006,58 @@ paths:
           schema:
             $ref: "#/definitions/Error"
 
+  /snapshot/copy-ahead:
+    get:
+      summary: Gets the state of the copy ahead of a snapshot. Post-boot only.
+      operationId: getCopyAhead
+      responses:
+        200:
+          description: The state of the copy
+          schema:
+            $ref: "#/definitions/CopyAheadStatus"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+    put:
+      summary:
+        Starts to copy guest memory to a snapshot's memory file while the
+        microVM runs. Post-boot only.
+      description:
+        The answer comes before the copy is done. When its state is Ready,
+        pause the microVM and create the snapshot with the same mem_file_path
+        and snapshot_type, which writes only the memory that changed since.
+        Needs dirty page tracking.
+      operationId: startCopyAhead
+      parameters:
+        - name: body
+          in: body
+          description: The snapshot to copy memory for.
+          required: true
+          schema:
+            $ref: "#/definitions/CopyAheadParams"
+      responses:
+        204:
+          description: Copy started
+        400:
+          description: Memory cannot be copied ahead
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      summary: Cancels the copy ahead of a snapshot, if there is one.
+      operationId: cancelCopyAhead
+      responses:
+        204:
+          description: There is no copy
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
   /snapshot/load:
     put:
       summary: Loads a snapshot. Pre-boot only.
@@ -2080,6 +2132,60 @@ definitions:
       ops:
         $ref: "#/definitions/TokenBucket"
         description: Token bucket with operations as tokens
+
+  CopyAheadParams:
+    type: object
+    required:
+      - mem_file_path
+    properties:
+      mem_file_path:
+        type: string
+        description:
+          The mem_file_path of the snapshot that will be created. A new or empty
+          file, or for a Diff also one that holds the guest memory of the last
+          snapshot.
+      snapshot_type:
+        type: string
+        enum:
+          - Full
+          - Diff
+        description: The type of that snapshot. Full by default.
+
+  CopyAheadStatus:
+    type: object
+    required:
+      - state
+      - rounds
+    properties:
+      state:
+        type: string
+        enum:
+          - None
+          - Copying
+          - Ready
+          - Failed
+        description:
+          The snapshot can be created when Ready. After Failed it can be created
+          as if nothing had been copied.
+      rounds:
+        type: array
+        items:
+          type: object
+          properties:
+            bytes:
+              type: integer
+              description: Bytes written to the memory file.
+            pause_us:
+              type: integer
+              description:
+                How long the vCPUs were stopped to take the dirty pages the
+                round began with.
+            copy_us:
+              type: integer
+              description: How long the copy and its flush took.
+      error:
+        type: string
+        description: Why the copy failed.
 
   SnapshotCreateParams:
     type: object

@@ -22,6 +22,7 @@
   - [Creating snapshots](#creating-snapshots)
     - [Creating full snapshots](#creating-full-snapshots)
     - [Creating diff snapshots](#creating-diff-snapshots)
+    - [Copying memory ahead of a snapshot](#copying-memory-ahead-of-a-snapshot)
     - [Syncing snapshot files](#syncing-snapshot-files)
   - [Resuming the microVM](#resuming-the-microvm)
   - [Loading snapshots](#loading-snapshots)
@@ -437,6 +438,43 @@ Creating a snapshot has some minor effects on the currently running microVM:
   terminate connection on resumption.
 - On x86_64, a notification for KVM-clock is injected to notify the guest about
   being paused.
+
+#### Copying memory ahead of a snapshot
+
+A microVM that tracks dirty pages (`track_dirty_pages`) can have most of its
+memory written before the pause:
+
+```bash
+curl --unix-socket /tmp/firecracker.socket -i \
+    -X PUT 'http://localhost/snapshot/copy-ahead' \
+    -H  'Content-Type: application/json' \
+    -d '{
+            "snapshot_type": "Full",
+            "mem_file_path": "./mem_file"
+    }'
+```
+
+The request returns at once. Firecracker then writes all memory (for a Diff, the
+pages written since the last snapshot) to `mem_file_path` while the microVM
+runs, and then, in further rounds, the pages written meanwhile. The vCPUs stop
+at the start of each round for as long as it takes to read the dirty pages'
+bitmap. The rounds end after a round of 8 MiB or less, after one that wrote more
+than half as much as the round before it, or after five.
+
+`GET /snapshot/copy-ahead` returns the state. When it is `Ready`, pause the
+microVM and send `PUT /snapshot/create` with the same `mem_file_path` and
+`snapshot_type`. It writes the pages that changed since the last round, and the
+file is then the one that a snapshot without the copy would have written.
+
+`DELETE /snapshot/copy-ahead` ends the copy. After that, after a copy that
+`Failed`, and when a snapshot is created before the copy is `Ready` or with
+another file or type, the next snapshot has every page it would have had without
+the copy. What was written to the file is of no use then.
+
+`mem_file_path` has to be a new or empty file, or for a Diff the memory file of
+the last snapshot. The request is refused without dirty page tracking, for a
+Full snapshot of a microVM restored through userfaultfd, and with huge pages,
+nested virtualization, hotpluggable memory or a device that a snapshot refuses.
 
 #### Syncing snapshot files
 

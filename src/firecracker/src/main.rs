@@ -58,17 +58,17 @@ const DEFAULT_API_SOCK_PATH: &str = "/run/firecracker.socket";
 // `/snapshot/create` takes `base_mem_file_path`, `disk-arrival` that a drive's requests wait for
 // the pieces of a file that is still arriving, `prefault` that `/machine-config` takes
 // `prefault_memory`, `mem-map` that `/snapshot/create` takes `mem_map_path`,
-// `prefault-list` that `/snapshot/load` takes `prefault_list_path`, and `prefault-map` that it
-// takes `prefault_list_map`.
+// `prefault-list` that `/snapshot/load` takes `prefault_list_path`, `prefault-map` that it
+// takes `prefault_list_map`, and `copy-ahead` that there is `/snapshot/copy-ahead`.
 const FIRECRACKER_VERSION: &str = if cfg!(feature = "fuzzing") {
     concat!(
         env!("CARGO_PKG_VERSION"),
-        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.fuzzing"
+        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.copy-ahead.fuzzing"
     )
 } else {
     concat!(
         env!("CARGO_PKG_VERSION"),
-        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map"
+        "+fcvm.drive-overrides.numa-window.write-set.tap-fd.pagemap-dirty.block-queues.save-base.disk-arrival.prefault.mem-map.prefault-list.prefault-map.copy-ahead"
     )
 };
 const MMDS_CONTENT_ARG: &str = "metadata";

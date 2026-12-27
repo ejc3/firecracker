@@ -35,6 +35,7 @@ use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
+use crate::vstate::copy_ahead::CopyAhead;
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
@@ -98,6 +99,10 @@ pub struct VmCommon {
     pub vcpus_handles: Mutex<Vec<VcpuHandle>>,
     /// Event fd written to by vCPUs on exit.
     pub vcpus_exit_evt: EventFd,
+    /// Memory being copied ahead of a snapshot.
+    pub(super) copy_ahead: Mutex<Option<CopyAhead>>,
+    /// Event fd written to when a round of that copy ends.
+    pub(super) copy_ahead_evt: EventFd,
     /// Whether KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 is on for this VM (aarch64 only). With it,
     /// KVM_GET_DIRTY_LOG copies a slot's log and leaves the log and the write protection as
     /// they are, and [`KvmVm::take_dirty_bitmap`] empties the logs slot by slot afterwards.
@@ -216,6 +221,7 @@ impl KvmVm {
         };
 
         let vcpus_exit_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(VmError::EventFd)?;
+        let copy_ahead_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(VmError::EventFd)?;
         let manual_dirty_log_protect = Self::enable_manual_dirty_log_protect(&fd);
 
         Ok(VmCommon {
@@ -230,6 +236,8 @@ impl KvmVm {
             uffd: None,
             vcpus_handles: Mutex::new(Vec::new()),
             vcpus_exit_evt,
+            copy_ahead: Mutex::new(None),
+            copy_ahead_evt,
             manual_dirty_log_protect,
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),
@@ -330,6 +338,11 @@ impl KvmVm {
         self.common.uffd = uffd;
     }
 
+    /// Whether a page fault handler supplies missing pages of guest memory.
+    pub(super) fn has_uffd(&self) -> bool {
+        self.common.uffd.is_some()
+    }
+
     /// Starts the microVM vCPUs.
     ///
     /// Sets the terminal to raw/non-blocking mode, then spawns a thread per vCPU
@@ -385,7 +398,11 @@ impl KvmVm {
                     .response_receiver()
                     .recv_timeout(crate::RECV_TIMEOUT_SEC)
             })
-            .any(|response| !matches!(response, Ok(crate::VcpuResponse::Paused)))
+            // Every response is received, also after a wrong one: a response left in its channel
+            // would be taken for the answer to the next event.
+            .fold(false, |wrong, response| {
+                wrong | !matches!(response, Ok(crate::VcpuResponse::Paused))
+            })
         {
             return Err(crate::VmmError::VcpuMessage);
         }
@@ -407,7 +424,11 @@ impl KvmVm {
                     .response_receiver()
                     .recv_timeout(crate::RECV_TIMEOUT_SEC)
             })
-            .any(|response| !matches!(response, Ok(crate::VcpuResponse::Resumed)))
+            // Every response is received, also after a wrong one: a response left in its channel
+            // would be taken for the answer to the next event.
+            .fold(false, |wrong, response| {
+                wrong | !matches!(response, Ok(crate::VcpuResponse::Resumed))
+            })
         {
             return Err(crate::VmmError::VcpuMessage);
         }
@@ -720,7 +741,7 @@ impl KvmVm {
     }
 
     /// Whether guest memory tracks dirty pages. Either every region does, or none does.
-    fn tracks_dirty_pages(&self) -> bool {
+    pub(super) fn tracks_dirty_pages(&self) -> bool {
         let guest_memory = self.guest_memory();
         let tracked = guest_memory
             .iter()
