@@ -832,6 +832,11 @@ impl KvmVm {
         file.set_len(expected_size)
             .map_err(|e| MemoryBackingFile("set_length", e))?;
 
+        // An old file of the right size is emptied where nothing needs what it holds, so that the
+        // snapshot leaves holes in it as in a new one.
+        let starts_empty = starts_empty
+            || (snapshot_type == SnapshotType::Full && self.empties(&file, expected_size));
+
         // A file that held no data reads as one hole after the set_len above, so a full snapshot
         // may skip zero pages. A page of anonymous memory that has no page table entry is one of
         // them and is skipped without being read, unless a userfaultfd handler supplies the
@@ -865,6 +870,40 @@ impl KvmVm {
             clean_gaps,
             sync_snapshot_files,
         )
+    }
+
+    /// Punches out all `size` bytes of `file`, the target of a Full snapshot, and returns whether
+    /// it did. It does not where guest memory may still have to be read from the file (a mapping
+    /// of it, or a page fault handler that may serve it), where a slot can be unplugged, whose
+    /// bytes a snapshot leaves in the file, or where the filesystem cannot.
+    fn empties(&self, file: &File, size: u64) -> bool {
+        use std::os::unix::fs::MetadataExt;
+
+        let Ok(target) = file.metadata() else {
+            return false;
+        };
+        let unneeded = self.common.uffd.is_none()
+            && self.guest_memory().iter().all(|region| {
+                region.region_type == GuestRegionType::Dram
+                    && region.file_offset().is_none_or(|mapped| {
+                        mapped.file().metadata().is_ok_and(|mapped| {
+                            (mapped.dev(), mapped.ino()) != (target.dev(), target.ino())
+                        })
+                    })
+            });
+        let Ok(size) = libc::off_t::try_from(size) else {
+            return false;
+        };
+        // SAFETY: fallocate takes no pointer.
+        unneeded
+            && unsafe {
+                libc::fallocate(
+                    std::os::fd::AsRawFd::as_raw_fd(file),
+                    libc::FALLOC_FL_KEEP_SIZE | libc::FALLOC_FL_PUNCH_HOLE,
+                    0,
+                    size,
+                )
+            } == 0
     }
 
     /// Writes all guest memory to the new or empty file at `mem_file_path`, taking the pages that
@@ -1261,7 +1300,9 @@ pub(crate) mod tests {
     use crate::vmm_config::machine_config::HugePageConfig;
     use crate::vstate::kvm::Kvm;
     use crate::vstate::memory::test_utils::data_runs;
-    use crate::vstate::memory::{Bytes, GuestRegionType, HOLE_GRANULE, MIN_HOLE, anonymous};
+    use crate::vstate::memory::{
+        Bytes, GuestRegionType, HOLE_GRANULE, MIN_HOLE, anonymous, snapshot_file,
+    };
 
     #[test]
     fn test_written_private_pages_are_the_written_ones() {
@@ -1884,6 +1925,46 @@ pub(crate) mod tests {
 
         // Seeking over the zero pages would leave the old 0xFF bytes under it.
         assert_eq!(first_difference(file.as_path(), &contents), None);
+    }
+
+    #[test]
+    fn test_full_snapshot_leaves_zero_pages_as_holes_over_an_old_file() {
+        let (vm, contents) = setup_vm_with_one_zero_run();
+        let file = TempFile::new().unwrap();
+        std::fs::write(file.as_path(), vec![0xFFu8; contents.len()]).unwrap();
+
+        vm.snapshot_memory_to_path(file.as_path(), SnapshotType::Full, false)
+            .unwrap();
+
+        let (zeros, end) = (ZERO_RUN as u64, (ZERO_RUN + MIN_HOLE) as u64);
+        assert_eq!(
+            data_runs(file.as_file()),
+            vec![(0, zeros), (end, contents.len() as u64 - end)]
+        );
+    }
+
+    #[test]
+    fn test_full_snapshot_keeps_the_file_that_guest_memory_is_mapped_from() {
+        // Emptying the file would lose every page that the guest has not touched.
+        let size = mib_to_bytes(1);
+        let file = TempFile::new().unwrap();
+        std::fs::write(file.as_path(), vec![0x33u8; size]).unwrap();
+        let mut vm = setup_vm();
+        vm.register_dram_memory_regions(
+            snapshot_file(
+                File::open(file.as_path()).unwrap(),
+                &[(GuestAddress(0), size)],
+                false,
+                HugePageConfig::None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        vm.snapshot_memory_to_path(file.as_path(), SnapshotType::Full, false)
+            .unwrap();
+
+        assert_eq!(first_difference(file.as_path(), &vec![0x33; size]), None);
     }
 
     #[test]

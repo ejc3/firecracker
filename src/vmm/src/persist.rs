@@ -44,7 +44,8 @@ use crate::vmm_config::instance_info::InstanceInfo;
 use crate::vmm_config::machine_config::{HugePageConfig, MachineConfigError, MachineConfigUpdate};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfigError;
 use crate::vmm_config::snapshot::{
-    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, NetworkOverride, SnapshotType,
+    CreateSnapshotParams, LoadSnapshotParams, MemBackendType, NetworkOverride,
+    SnapshotLoadHugePageConfig, SnapshotType,
 };
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
@@ -618,6 +619,10 @@ pub fn restore_from_snapshot(
                 vm_resources.machine_config.huge_pages,
             )
             .map_err(RestoreFromSnapshotGuestMemoryError::File)?;
+            if params.huge_pages != SnapshotLoadHugePageConfig::None {
+                memory::map_free_blocks(&guest_memory)
+                    .map_err(|err| RestoreFromSnapshotGuestMemoryError::File(err.into()))?;
+            }
             if let Some(path) = &params.mem_backend.write_set_path {
                 populate_write_set(&guest_memory, path);
             }
