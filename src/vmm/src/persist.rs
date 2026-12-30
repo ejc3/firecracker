@@ -620,7 +620,7 @@ pub fn restore_from_snapshot(
             )
             .map_err(RestoreFromSnapshotGuestMemoryError::File)?;
             if params.huge_pages != SnapshotLoadHugePageConfig::None {
-                memory::map_free_blocks(&guest_memory)
+                memory::map_free_blocks(&guest_memory, params.mem_backend.free_ranges.as_deref())
                     .map_err(|err| RestoreFromSnapshotGuestMemoryError::File(err.into()))?;
             }
             if let Some(path) = &params.mem_backend.write_set_path {
@@ -1415,6 +1415,7 @@ mod tests {
                 backend_path: PathBuf::new(),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: false,

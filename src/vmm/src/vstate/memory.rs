@@ -1947,7 +1947,11 @@ const MAX_FREE_RUNS: usize = 256;
 /// The runs of whole [`FREE_BLOCK`]s that lie in holes of `file` between `start` and `end`, as
 /// offsets from `start`. The search looks at most once at each block. It ends without an error
 /// where the filesystem reports no holes.
-fn free_runs(file: &File, start: u64, end: u64) -> Vec<(u64, u64)> {
+///
+/// `by_block` goes on at the next block after each piece of data, and otherwise the search goes on
+/// where the data ends. tmpfs finds that end by a look at every page: 1 ms for 230 MiB of data,
+/// where asking once for each block takes 0.03 ms. The others have it in their extents.
+fn free_runs(file: &File, start: u64, end: u64, by_block: bool) -> Vec<(u64, u64)> {
     let seek = |from: u64, whence: libc::c_int| -> Option<u64> {
         // SAFETY: lseek takes no pointer. Nothing reads this file through its position.
         let found =
@@ -1970,33 +1974,59 @@ fn free_runs(file: &File, start: u64, end: u64) -> Vec<(u64, u64)> {
         if start + data >= end {
             break;
         }
-        let Some(hole) = seek(start + data, libc::SEEK_HOLE) else {
-            return Vec::new();
+        from = if by_block {
+            free + FREE_BLOCK
+        } else {
+            let Some(hole) = seek(start + data, libc::SEEK_HOLE) else {
+                return Vec::new();
+            };
+            align_up!(hole - start, FREE_BLOCK)
         };
-        from = align_up!(hole - start, FREE_BLOCK);
-    }
-    if runs.len() > MAX_FREE_RUNS {
-        runs.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
-        runs.truncate(MAX_FREE_RUNS);
     }
     runs
 }
 
-/// Replaces the parts of `regions`, private mappings of a memory file, that are holes in the file
-/// with fresh memory that asks for huge pages. It reads as zeros, as a hole does. The guest's
+/// The runs of whole [`FREE_BLOCK`]s between `start` and `end` of a file that lie in one of
+/// `ranges`, each an offset and a length in the file, as offsets from `start`.
+fn runs_within(ranges: &[[u64; 2]], start: u64, end: u64) -> Vec<(u64, u64)> {
+    ranges
+        .iter()
+        .filter_map(|&[offset, len]| {
+            let from = offset.clamp(start, end) - start;
+            let to = offset.saturating_add(len).clamp(start, end) - start;
+            let (from, to) = (align_up!(from, FREE_BLOCK), align_down!(to, FREE_BLOCK));
+            (from < to).then(|| (from, to - from))
+        })
+        .collect()
+}
+
+/// Replaces the parts of `regions`, private mappings of a memory file, that are free with fresh
+/// memory that asks for huge pages: those in `ranges`, which the caller knows to hold only zeros,
+/// or without `ranges` the holes in the file. It reads as zeros, as a hole does. The guest's
 /// first write to a free block then takes one page fault, where the mapping of the file takes one
 /// for each page, reads a page of the file and copies it. With dirty tracking KVM still maps 4 KiB
 /// at a time, but the host has the block at the first of those faults.
-pub fn map_free_blocks(regions: &[GuestRegionMmap]) -> Result<(), MemoryError> {
+pub fn map_free_blocks(
+    regions: &[GuestRegionMmap],
+    ranges: Option<&[[u64; 2]]>,
+) -> Result<(), MemoryError> {
     for region in regions {
         let Some(file) = region.file_offset() else {
             continue;
         };
-        if !BackingFileSystem::of(file.file()).is_ok_and(|fs| fs.reports_holes()) {
-            continue;
+        let (start, end) = (file.start(), file.start() + region.len());
+        let mut runs = match (ranges, BackingFileSystem::of(file.file())) {
+            (Some(ranges), _) => runs_within(ranges, start, end),
+            (None, Ok(fs)) if fs.reports_holes() => {
+                free_runs(file.file(), start, end, fs.is_shmem())
+            }
+            (None, _) => continue,
+        };
+        if runs.len() > MAX_FREE_RUNS {
+            runs.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
+            runs.truncate(MAX_FREE_RUNS);
         }
-        let start = file.start();
-        for (offset, len) in free_runs(file.file(), start, start + region.len()) {
+        for (offset, len) in runs {
             let len = u64_to_usize(len);
             // SAFETY: the run lies within the region, which was just mapped and which nothing
             // uses yet. MAP_FIXED replaces exactly that range.
@@ -3588,8 +3618,30 @@ mod tests {
         )
         .unwrap();
         assert!(fresh(&memory).is_empty());
-        map_free_blocks(&memory).unwrap();
+        for region in &memory {
+            let start = region.file_offset().unwrap().start();
+            let find = |by_block| free_runs(file.as_file(), start, start + region.len(), by_block);
+            assert_eq!(find(true), find(false));
+            assert!(!find(true).is_empty());
+        }
+        map_free_blocks(&memory, None).unwrap();
         assert_eq!(fresh(&memory), [1, 2, 4, 5, 7, 8]);
+
+        // A list is taken for the truth, and only its whole blocks. The second range starts in the
+        // middle of block 4, the first region's last, and ends in the middle of block 8.
+        let block = BLOCK as u64;
+        let list = [[block, block], [4 * block + 1, 4 * block], [u64::MAX, 2]];
+        let listed = snapshot_file(
+            File::open(file.as_path()).unwrap(),
+            &regions,
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        map_free_blocks(&listed, Some(&[])).unwrap();
+        assert!(fresh(&listed).is_empty());
+        map_free_blocks(&listed, Some(&list)).unwrap();
+        assert_eq!(fresh(&listed), [1, 5, 6, 7]);
 
         // The guest reads what the file holds, and what it writes stays out of the file.
         let mut contents = Vec::new();

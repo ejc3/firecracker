@@ -383,6 +383,7 @@ fn verify_load_snapshot(
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -411,6 +412,7 @@ fn verify_load_snapshot(
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             })
         );
     }
@@ -503,6 +505,7 @@ fn test_the_guest_counter_stands_still_from_the_pause_to_the_resume_of_a_clone()
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -674,6 +677,7 @@ fn load_paused_microvm(
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -779,6 +783,7 @@ fn test_load_snapshot_rejects_hugetlbfs_with_file_backend() {
                 backend_path: memory_file.as_path().to_path_buf(),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -857,6 +862,7 @@ fn verify_load_snap_disallowed_after_boot_resources(res: VmmAction, res_name: &s
             backend_path: memory_file.as_path().to_path_buf(),
             backend_type: MemBackendType::File,
             write_set_path: None,
+            free_ranges: None,
         },
         track_dirty_pages: false,
         resume_vm: false,

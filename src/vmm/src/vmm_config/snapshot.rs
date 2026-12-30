@@ -267,6 +267,12 @@ pub struct MemBackendConfig {
     /// brings, while the vCPU waits. Ranges outside the memory file's regions are ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub write_set_path: Option<PathBuf>,
+    /// File backend only: parts of the memory file, as offset and length in bytes, that hold only
+    /// zeros. The guest gets fresh memory there, and what the file holds is not looked at, so a
+    /// range with data in it corrupts the guest. Without the field the restore looks for the holes
+    /// of the file itself, which is slow when many restores of one file do it at once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub free_ranges: Option<Vec<[u64; 2]>>,
 }
 
 /// The microVM state options.

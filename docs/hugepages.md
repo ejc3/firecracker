@@ -90,6 +90,10 @@ such a block then takes one page fault instead of 512, and up to 2MB of host mem
 `"huge_pages": "None"` keeps them mapped from the file, and so does a file on a filesystem other
 than btrfs, ext4, tmpfs and XFS. At most 256 runs of blocks, the longest, are mapped this way.
 
+To look for holes locks the file on some filesystems, so many restores of one file at once wait for
+each other: 100 of them took 180 ms on btrfs where one takes 0.2 ms. Look once, when the memory
+file is complete, and give the ranges to each load as `mem_backend.free_ranges`.
+
 `Transparent` is accepted with UFFD, although UFFD may limit
 the effectiveness of transparent huge pages.
 
