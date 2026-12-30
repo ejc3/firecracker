@@ -5,7 +5,6 @@ use std::io;
 use std::ops::Deref;
 use std::sync::Arc;
 
-use aws_lc_rs::rand;
 use vm_memory::GuestMemoryError;
 use vmm_sys_util::eventfd::EventFd;
 
@@ -44,7 +43,7 @@ pub enum EntropyError {
     /// Bad guest memory buffer: {0}
     GuestMemory(#[from] GuestMemoryError),
     /// Could not get random bytes: {0}
-    Random(#[from] aws_lc_rs::error::Unspecified),
+    Random(std::io::Error),
     /// Underlying IovDeque error: {0}
     IovDeque(#[from] IovDequeError),
 }
@@ -140,8 +139,9 @@ impl Entropy {
         let len = std::cmp::min(buffer.len(), MAX_ENTROPY_BYTES);
 
         let mut rand_bytes = vec![0; len as usize];
-        rand::fill(&mut rand_bytes).inspect_err(|_| {
+        crate::utils::os_random(&mut rand_bytes).map_err(|err| {
             metrics.host_rng_fails.inc();
+            EntropyError::Random(err)
         })?;
 
         // It is ok to unwrap here. We are writing `len` bytes at offset 0.
