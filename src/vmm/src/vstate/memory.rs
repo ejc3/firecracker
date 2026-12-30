@@ -1694,6 +1694,20 @@ impl BackingFileSystem {
         }
     }
 
+    /// Whether a hole that lseek(2) reports in a file here holds no data. A filesystem on FUSE or
+    /// on the network can answer without the pages that are written and not yet sent, so only the
+    /// local ones known to look at them count.
+    fn reports_holes(&self) -> bool {
+        [
+            libc::BTRFS_SUPER_MAGIC,
+            libc::EXT4_SUPER_MAGIC,
+            libc::TMPFS_MAGIC,
+            libc::XFS_SUPER_MAGIC,
+        ]
+        .iter()
+        .any(|&magic| self.magic == i128::from(magic))
+    }
+
     /// Returns whether the file is on tmpfs, where an ordinary memfd lives.
     pub fn is_shmem(&self) -> bool {
         self.magic == i128::from(libc::TMPFS_MAGIC)
@@ -1920,6 +1934,94 @@ pub fn snapshot_file(
         track_dirty_pages,
         huge_pages.madvise_flags(),
     )
+}
+
+/// The size of a transparent huge page. Guest memory is mapped at a multiple of it
+/// ([`GUEST_MEMORY_ALIGNMENT`]).
+const FREE_BLOCK: u64 = 2 << 20;
+
+/// The most runs of free blocks that a restore maps on their own. Each one splits the mapping of
+/// the file, and a process may hold 65530 mappings.
+const MAX_FREE_RUNS: usize = 256;
+
+/// The runs of whole [`FREE_BLOCK`]s that lie in holes of `file` between `start` and `end`, as
+/// offsets from `start`. The search looks at most once at each block. It ends without an error
+/// where the filesystem reports no holes.
+fn free_runs(file: &File, start: u64, end: u64) -> Vec<(u64, u64)> {
+    let seek = |from: u64, whence: libc::c_int| -> Option<u64> {
+        // SAFETY: lseek takes no pointer. Nothing reads this file through its position.
+        let found =
+            unsafe { libc::lseek(file.as_raw_fd(), libc::off_t::try_from(from).ok()?, whence) };
+        u64::try_from(found).ok()
+    };
+    let mut runs = Vec::new();
+    let mut from = 0;
+    while start + from < end {
+        // No data is left where the seek finds none.
+        let data = match seek(start + from, libc::SEEK_DATA) {
+            Some(data) => data.min(end) - start,
+            None if io::Error::last_os_error().raw_os_error() == Some(libc::ENXIO) => end - start,
+            None => return Vec::new(),
+        };
+        let free = align_down!(data, FREE_BLOCK);
+        if free > from {
+            runs.push((from, free - from));
+        }
+        if start + data >= end {
+            break;
+        }
+        let Some(hole) = seek(start + data, libc::SEEK_HOLE) else {
+            return Vec::new();
+        };
+        from = align_up!(hole - start, FREE_BLOCK);
+    }
+    if runs.len() > MAX_FREE_RUNS {
+        runs.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
+        runs.truncate(MAX_FREE_RUNS);
+    }
+    runs
+}
+
+/// Replaces the parts of `regions`, private mappings of a memory file, that are holes in the file
+/// with fresh memory that asks for huge pages. It reads as zeros, as a hole does. The guest's
+/// first write to a free block then takes one page fault, where the mapping of the file takes one
+/// for each page, reads a page of the file and copies it. With dirty tracking KVM still maps 4 KiB
+/// at a time, but the host has the block at the first of those faults.
+pub fn map_free_blocks(regions: &[GuestRegionMmap]) -> Result<(), MemoryError> {
+    for region in regions {
+        let Some(file) = region.file_offset() else {
+            continue;
+        };
+        if !BackingFileSystem::of(file.file()).is_ok_and(|fs| fs.reports_holes()) {
+            continue;
+        }
+        let start = file.start();
+        for (offset, len) in free_runs(file.file(), start, start + region.len()) {
+            let len = u64_to_usize(len);
+            // SAFETY: the run lies within the region, which was just mapped and which nothing
+            // uses yet. MAP_FIXED replaces exactly that range.
+            let mapped = unsafe {
+                libc::mmap(
+                    region.as_ptr().add(u64_to_usize(offset)).cast(),
+                    len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_FIXED | libc::MAP_ANONYMOUS | libc::MAP_PRIVATE | libc::MAP_NORESERVE,
+                    -1,
+                    0,
+                )
+            };
+            if mapped == libc::MAP_FAILED {
+                return Err(MemoryError::MmapRegionError(MmapRegionError::Mmap(
+                    io::Error::last_os_error(),
+                )));
+            }
+            // SAFETY: the range was just mapped.
+            if unsafe { libc::madvise(mapped, len, libc::MADV_HUGEPAGE) } != 0 {
+                return Err(MemoryError::Madvise(io::Error::last_os_error()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Maps the backing file of a UFFD minor-fault handler, which holds the guest memory of a
@@ -3407,8 +3509,100 @@ mod tests {
             let mut dumped = Vec::new();
             memory_file.rewind().unwrap();
             memory_file.read_to_end(&mut dumped).unwrap();
-            assert!(dumped == contents, "{what}: the file differs from guest memory");
+            assert!(
+                dumped == contents,
+                "{what}: the file differs from guest memory"
+            );
         }
+    }
+
+    /// The path in /proc/self/maps of the mapping that holds `address`, empty for fresh memory.
+    fn mapped_file_at(address: usize) -> String {
+        std::fs::read_to_string("/proc/self/maps")
+            .unwrap()
+            .lines()
+            .find_map(|line| {
+                let (range, rest) = line.split_once(' ').unwrap();
+                let (from, to) = range.split_once('-').unwrap();
+                let within = usize::from_str_radix(from, 16).unwrap() <= address
+                    && address < usize::from_str_radix(to, 16).unwrap();
+                within.then(|| rest.split_whitespace().skip(4).collect())
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn test_holes_count_only_on_local_filesystems() {
+        let on = |magic| BackingFileSystem {
+            magic: i128::from(magic),
+            block_size: 4096,
+        };
+        assert!(on(libc::BTRFS_SUPER_MAGIC).reports_holes());
+        assert!(on(libc::TMPFS_MAGIC).reports_holes());
+        assert!(!on(libc::FUSE_SUPER_MAGIC).reports_holes());
+        assert!(!on(libc::NFS_SUPER_MAGIC).reports_holes());
+    }
+
+    #[test]
+    fn test_free_blocks_of_a_snapshot_file_are_fresh_memory() {
+        // Two regions, one after the other in the file. In blocks of 2 MiB: data in block 0, in
+        // the last page of block 3 and in all of block 6; the first region ends with block 4.
+        const BLOCK: usize = 2 << 20;
+        let regions = [
+            (GuestAddress(0), 5 * BLOCK),
+            (GuestAddress(1 << 32), 4 * BLOCK),
+        ];
+        let page = host_page_size();
+        let mut expected = vec![0u8; 9 * BLOCK];
+        expected[..page].fill(1);
+        expected[4 * BLOCK - page..4 * BLOCK].fill(2);
+        expected[6 * BLOCK..7 * BLOCK].fill(3);
+        let file = TempFile::new().unwrap();
+        file.as_file().set_len(expected.len() as u64).unwrap();
+        for data in [0..page, 4 * BLOCK - page..4 * BLOCK, 6 * BLOCK..7 * BLOCK] {
+            std::os::unix::fs::FileExt::write_all_at(
+                file.as_file(),
+                &expected[data.clone()],
+                data.start as u64,
+            )
+            .unwrap();
+        }
+        let fresh = |regions: &[GuestRegionMmap]| -> Vec<usize> {
+            regions
+                .iter()
+                .flat_map(|region| {
+                    let first = u64_to_usize(region.file_offset().unwrap().start()) / BLOCK;
+                    (0..region.size() / BLOCK)
+                        .map(move |block| (first + block, region.as_ptr() as usize + block * BLOCK))
+                })
+                .filter(|&(_, address)| mapped_file_at(address).is_empty())
+                .map(|(block, _)| block)
+                .collect()
+        };
+
+        let memory = snapshot_file(
+            File::open(file.as_path()).unwrap(),
+            &regions,
+            false,
+            HugePageConfig::None,
+        )
+        .unwrap();
+        assert!(fresh(&memory).is_empty());
+        map_free_blocks(&memory).unwrap();
+        assert_eq!(fresh(&memory), [1, 2, 4, 5, 7, 8]);
+
+        // The guest reads what the file holds, and what it writes stays out of the file.
+        let mut contents = Vec::new();
+        for region in &memory {
+            // SAFETY: the region is mapped, and nothing writes to it meanwhile.
+            contents.extend_from_slice(unsafe {
+                std::slice::from_raw_parts(region.as_ptr(), region.size())
+            });
+            // SAFETY: as above.
+            unsafe { region.as_ptr().write_bytes(9, region.size()) };
+        }
+        assert!(contents == expected);
+        assert!(std::fs::read(file.as_path()).unwrap() == expected);
     }
 
     // Dumps guest memory mapped from a file that was then cut to half its length, as when the
