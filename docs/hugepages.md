@@ -81,7 +81,16 @@ corresponding huge page configurations.
 
 Explicit `2M` hugetlbfs pages require a page fault handler (`Uffd`,
 `SharedMemfd` or `UffdMinor`), so combining `2M` with file-backed restore
-returns an error. `Transparent` is accepted with UFFD, although UFFD may limit
+returns an error.
+
+A file-backed restore maps the 2MB blocks that are holes in the memory file, which are memory
+the guest never used, as fresh memory with transparent huge pages. The guest's first write to
+such a block then takes one page fault instead of 512, and up to 2MB of host memory. With
+`track_dirty_pages` KVM still maps 4K at a time, which saves less. A load with
+`"huge_pages": "None"` keeps them mapped from the file, and so does a file on a filesystem other
+than btrfs, ext4, tmpfs and XFS. At most 256 runs of blocks, the longest, are mapped this way.
+
+`Transparent` is accepted with UFFD, although UFFD may limit
 the effectiveness of transparent huge pages.
 
 When restoring snapshots via UFFD, Firecracker will send the configured page
