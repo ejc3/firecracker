@@ -1970,6 +1970,20 @@ definitions:
           the restore. Each range is populated writable before the VM runs, so the
           guest's first write does not take a copy-on-write fault. A file that cannot be
           read is logged and ignored.
+      free_ranges:
+        type: array
+        items:
+          type: array
+          items:
+            type: integer
+            format: int64
+          minItems: 2
+          maxItems: 2
+        description: File backend only. Parts of the memory file, each an offset and a
+          length in bytes, that hold only zeros. The guest gets fresh memory there, and
+          the file is not looked at, so a range with data in it corrupts the guest.
+          Without the field the restore looks for the holes of the file itself, which is
+          slow when many restores of one file do it at once.
 
   Metrics:
     type: object

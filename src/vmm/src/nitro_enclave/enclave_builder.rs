@@ -752,6 +752,7 @@ mod tests {
                         backend_type: MemBackendType::SharedMemfd,
                         backend_path: "/x".into(),
                         write_set_path: None,
+                        free_ranges: None,
                     }),
                     ..Default::default()
                 },

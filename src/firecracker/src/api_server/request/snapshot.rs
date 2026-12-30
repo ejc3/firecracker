@@ -102,6 +102,7 @@ fn parse_put_snapshot_load(body: &Body) -> Result<ParsedRequest, RequestError> {
                 backend_path: snapshot_config.mem_file_path.unwrap(),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             }
         }
     };
@@ -214,7 +215,8 @@ mod tests {
             "snapshot_path": "foo",
             "mem_backend": {
                 "backend_path": "bar",
-                "backend_type": "File"
+                "backend_type": "File",
+                "free_ranges": [[0, 2097152], [8388608, 4194304]]
             },
             "huge_pages": "2M"
         }"#;
@@ -224,6 +226,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: Some(vec![[0, 2097152], [8388608, 4194304]]),
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -262,6 +265,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::UffdMinor,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -300,6 +304,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: true,
             resume_vm: false,
@@ -339,6 +344,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::Uffd,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -376,6 +382,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::SharedMemfd,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -419,6 +426,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::Uffd,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
@@ -485,6 +493,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: false,
@@ -526,6 +535,7 @@ mod tests {
                 backend_path: PathBuf::from("bar"),
                 backend_type: MemBackendType::File,
                 write_set_path: None,
+                free_ranges: None,
             },
             track_dirty_pages: false,
             resume_vm: true,
