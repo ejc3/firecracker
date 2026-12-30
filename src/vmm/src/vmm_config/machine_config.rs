@@ -492,6 +492,7 @@ mod tests {
             backend_path: PathBuf::from("/backend.sock"),
             backend_type,
             write_set_path: None,
+            free_ranges: None,
         };
 
         // Only `SharedMemfd` makes sense at boot: `File` and `Uffd` describe how memory is
