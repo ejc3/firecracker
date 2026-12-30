@@ -5,9 +5,11 @@ use std::convert::TryInto;
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use aws_lc_rs::aead::{AES_256_GCM, Aad, Nonce, RandomizedNonceKey};
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
 use base64::Engine;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+use crate::utils::os_random;
 
 /// Length of initialization vector.
 pub const IV_LEN: usize = 12;
@@ -46,7 +48,7 @@ pub enum MmdsTokenError {
 }
 
 pub struct TokenAuthority {
-    cipher: RandomizedNonceKey,
+    cipher: LessSafeKey,
     // Token expiries are encrypted as milliseconds since this instant.
     epoch: Instant,
     // Number of tokens encrypted under the current key.
@@ -106,7 +108,7 @@ impl TokenAuthority {
         }
 
         let expiry = Instant::now() + Duration::from_secs(u64::from(ttl_seconds));
-        // Encrypt expiry (RandomizedNonceKey generates nonce automatically).
+        // Encrypt expiry under a new random nonce.
         self.encrypt_expiry(expiry)
     }
 
@@ -118,9 +120,16 @@ impl TokenAuthority {
         let mut expiry_as_bytes = expiry_ms.to_le_bytes();
         let aad = Aad::from(self.aad.as_bytes());
 
-        let (nonce, tag) = self
+        // A random nonce for each token, at most 2^32 of them for a key (check_encryption_count).
+        let mut iv = [0u8; IV_LEN];
+        os_random(&mut iv).map_err(|_| MmdsTokenError::TokenEncryption)?;
+        let tag = self
             .cipher
-            .seal_in_place_separate_tag(aad, &mut expiry_as_bytes)
+            .seal_in_place_separate_tag(
+                Nonce::assume_unique_for_key(iv),
+                aad,
+                &mut expiry_as_bytes,
+            )
             .map_err(|_| MmdsTokenError::TokenEncryption)?;
 
         // Tag must be of size `TAG_LEN`.
@@ -129,7 +138,7 @@ impl TokenAuthority {
             .try_into()
             .map_err(|_| MmdsTokenError::TokenEncryption)?;
 
-        Ok(Token::new(*nonce.as_ref(), expiry_as_bytes, tag_as_bytes))
+        Ok(Token::new(iv, expiry_as_bytes, tag_as_bytes))
     }
 
     /// Attempts to decrypt expiry value within token sequence. Returns false if expiry
@@ -180,13 +189,15 @@ impl TokenAuthority {
     }
 
     /// Create a new AES-GCM cipher entity.
-    fn create_cipher() -> Result<RandomizedNonceKey, MmdsTokenError> {
+    fn create_cipher() -> Result<LessSafeKey, MmdsTokenError> {
         // Randomly generate a 256-bit key to be used for encryption/decryption purposes.
         let mut key = [0u8; KEY_LEN];
-        aws_lc_rs::rand::fill(&mut key).map_err(|_| MmdsTokenError::KeyGeneration)?;
+        os_random(&mut key).map_err(|_| MmdsTokenError::KeyGeneration)?;
 
         // Create cipher entity to handle encryption/decryption.
-        RandomizedNonceKey::new(&AES_256_GCM, &key).map_err(|_| MmdsTokenError::KeyGeneration)
+        let key =
+            UnboundKey::new(&AES_256_GCM, &key).map_err(|_| MmdsTokenError::KeyGeneration)?;
+        Ok(LessSafeKey::new(key))
     }
 
     /// Make sure to reinitialize the cipher under a new key before reaching
@@ -279,6 +290,23 @@ mod tests {
 
         token_authority.set_aad("foo");
         assert_eq!(token_authority.aad, "microvmid=foo".to_string());
+    }
+
+    /// What a microVM restored from a snapshot gets, and another one from the same snapshot.
+    #[test]
+    fn test_each_authority_has_a_key_of_its_own() {
+        let mut first = TokenAuthority::try_new().unwrap();
+        let mut second = TokenAuthority::try_new().unwrap();
+        second.epoch = first.epoch;
+        for authority in [&mut first, &mut second] {
+            authority.set_aad("the same microVM");
+        }
+        let token = first.generate_token_secret(60).unwrap();
+        assert!(first.is_valid(&token));
+        assert!(!second.is_valid(&token));
+        // And each token a nonce of its own.
+        let ivs = [0; 2].map(|_| first.create_token(60).unwrap().iv);
+        assert_ne!(ivs[0], ivs[1]);
     }
 
     #[test]
