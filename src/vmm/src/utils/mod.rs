@@ -8,6 +8,32 @@ pub mod net;
 /// Module with external libc functions
 pub mod signal;
 
+/// Fills `buf` with random bytes from the kernel, getrandom(2).
+///
+/// Used in place of aws-lc's generator. The first bytes that a process asks of that one make it
+/// collect entropy from the CPU's timing, about 40 ms of CPU time, and each microVM restored from a
+/// snapshot needs a few bytes before it can run. The kernel's generator is seeded once for the host,
+/// and its state is in no microVM's snapshot, so two microVMs restored from one snapshot get
+/// different bytes.
+pub fn os_random(buf: &mut [u8]) -> std::io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let rest = &mut buf[filled..];
+        // SAFETY: the pointer and the length are those of `rest`.
+        let n = unsafe { libc::getrandom(rest.as_mut_ptr().cast(), rest.len(), 0) };
+        match usize::try_from(n) {
+            Ok(n) => filled += n,
+            Err(_) => {
+                let err = std::io::Error::last_os_error();
+                if err.kind() != std::io::ErrorKind::Interrupted {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::num::Wrapping;
@@ -212,6 +238,46 @@ pub fn set_stdout_nonblocking() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn os_random_fills_the_whole_buffer_anew_each_time() {
+        // More than the 256 bytes that one getrandom call always returns whole.
+        let (mut first, mut second) = ([0u8; 4096], [0u8; 4096]);
+        os_random(&mut first).unwrap();
+        os_random(&mut second).unwrap();
+        assert_ne!(first, second);
+        // A run of 16 zeros in 4096 random bytes has a chance of about 2^-116.
+        assert!(!first.windows(16).any(|run| run.iter().all(|byte| *byte == 0)));
+        os_random(&mut []).unwrap();
+    }
+
+    /// The first use of aws-lc's generator in a process costs tens of milliseconds of CPU time
+    /// (see [`os_random`]), and a snapshot load would pay that for every microVM.
+    #[test]
+    fn nothing_draws_from_the_generator_of_aws_lc() {
+        // In two parts, so that this file does not match.
+        let names = [concat!("aws_lc_rs::", "rand"), concat!("Randomized", "NonceKey")];
+        let mut dirs = vec![std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/src"
+        ))];
+        let mut files = 0;
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|kind| kind == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for name in names {
+                        assert!(!source.contains(name), "{} uses {name}", path.display());
+                    }
+                    files += 1;
+                }
+            }
+        }
+        assert!(files > 50, "read only {files} files");
+    }
 
     #[test]
     fn test_u32_mib_to_bytes_does_not_wrap() {

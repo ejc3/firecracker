@@ -8,7 +8,6 @@
 use std::ffi::CString;
 use std::fmt::Debug;
 
-use aws_lc_rs::rand;
 use vm_fdt::{Error as VmFdtError, FdtWriter, FdtWriterNode};
 use vm_memory::{GuestMemoryBackend, GuestMemoryError, GuestMemoryRegion};
 
@@ -290,7 +289,7 @@ fn create_chosen_node(
     }
 
     let mut rng_seed = [0u8; 64];
-    rand::fill(&mut rng_seed).expect("could not generate rng-seed");
+    crate::utils::os_random(&mut rng_seed).expect("could not generate rng-seed");
     fdt.property("rng-seed", &rng_seed)?;
 
     fdt.end_node(chosen)?;
