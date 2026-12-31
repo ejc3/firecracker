@@ -40,8 +40,9 @@ pub enum MemBackendType {
     /// process also serves page faults through UFFD.
     ///
     /// Do not take a Diff snapshot of such a VM on a host with swap when a balloon discards its
-    /// memory, unless it has huge pages: a page that was discarded, written again and swapped
-    /// out is saved as zeros (`with_entries` in `vstate/memory.rs`).
+    /// memory, unless it is on hugetlbfs (`HugePageConfig::Hugetlbfs2M`): a page that was
+    /// discarded, written again and swapped out is saved as zeros (`with_entries` in
+    /// `vstate/memory.rs`).
     SharedMemfd,
     /// Guest memory is mapped `MAP_PRIVATE` over a backing file received from the handler
     /// over the UDS. The userfaultfd is registered in `UFFDIO_REGISTER_MODE_MINOR`, so the
