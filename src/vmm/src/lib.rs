@@ -601,8 +601,10 @@ impl Vmm {
 
         // Advance the counter offset by the length of the pause before any vCPU runs again,
         // so the guest's counter goes on from where it stopped. The pause record moves with
-        // the offset and is dropped only once the vCPUs run: if anything below fails the VM is
-        // still paused, and a later resume advances by the time since.
+        // the offset and is dropped only once every vCPU has answered that it runs. A failure
+        // before resume_vcpus() sends its first event leaves the VM paused, and a later resume
+        // advances by the time since. After a failure inside it, some vCPUs may already run: a
+        // later resume then sets the counter back under them by the time since this one.
         #[cfg(target_arch = "aarch64")]
         if let (Some(paused_at), Some(offset)) = (self.paused_at_counter, self.counter_offset) {
             let now = crate::vstate::vm::KvmVm::host_counter();

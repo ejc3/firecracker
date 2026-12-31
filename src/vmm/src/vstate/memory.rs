@@ -292,6 +292,10 @@ fn page_action(written: bool, discarded: bool, has_entry: bool) -> PageAction {
 /// hugetlb entry that is not present, such as a migration entry, gets neither pagemap bit, and
 /// mincore reports it resident. Taking both needs no knowledge of the mapping, which matters
 /// because a private-file discard leaves ordinary anonymous memory in a hugetlbfs region.
+///
+/// This holds for private memory only. When a small page of a shared mapping of a memfd
+/// (`MemBackendType::SharedMemfd`) is swapped out, its page table entry is cleared and mincore
+/// reports it not resident, so it looks like a page that was never written.
 fn with_entries(pagemap: &[u64], resident: &[u8]) -> u64 {
     pagemap
         .iter()
