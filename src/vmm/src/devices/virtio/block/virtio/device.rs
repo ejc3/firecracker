@@ -72,18 +72,15 @@ pub struct DiskProperties {
 impl DiskProperties {
     // Helper function that opens the file with the proper access permissions
     fn open_file(disk_image_path: &str, is_disk_read_only: bool) -> Result<File, VirtioBlockError> {
-        let file = OpenOptions::new()
+        OpenOptions::new()
             .read(true)
             .write(!is_disk_read_only)
             .open(PathBuf::from(&disk_image_path))
-            .map_err(|x| VirtioBlockError::BackingFile(x, disk_image_path.to_string()))?;
-        Self::without_readahead(&file);
-        Ok(file)
+            .map_err(|x| VirtioBlockError::BackingFile(x, disk_image_path.to_string()))
     }
 
     /// Whether a file on a filesystem of this type (`statfs.f_type`, linux/magic.h) is read
-    /// by asking a server: FUSE and NFS. A read of such a file is a round trip, and the
-    /// kernel's readahead is what makes one round trip carry many pages.
+    /// by asking a server: FUSE and NFS.
     fn reads_ask_a_server(fs_type: i64) -> bool {
         const FUSE_SUPER_MAGIC: i64 = 0x6573_5546;
         const NFS_SUPER_MAGIC: i64 = 0x6969;
@@ -99,28 +96,6 @@ impl DiskProperties {
         unsafe {
             libc::fstatfs(file.as_raw_fd(), stat.as_mut_ptr()) == 0
                 && Self::reads_ask_a_server(stat.assume_init().f_type as i64)
-        }
-    }
-
-    /// Turn off the host's readahead for a drive's backing file on a local filesystem. The
-    /// guest kernel reads ahead in its own page cache, so host readahead only reads past what
-    /// the guest asked for, and on btrfs, whose files read ahead up to 4 MiB, each clone's
-    /// drive reads well past what its guest asked for.
-    ///
-    /// A file on FUSE or NFS keeps its readahead. There every read is a request to a server,
-    /// and with readahead off the guest's reads reach it a page or two at a time: a nested
-    /// guest's drive sits on a FUSE mount served over vsock by the level above.
-    ///
-    /// A file whose filesystem will not say its type, or refuses the advice, is used as it
-    /// is.
-    fn without_readahead(file: &File) {
-        if Self::file_reads_ask_a_server(file) {
-            return;
-        }
-        // SAFETY: `file` is an open descriptor; posix_fadvise reads nothing through pointers.
-        let ret = unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_RANDOM) };
-        if ret != 0 {
-            warn!("posix_fadvise(POSIX_FADV_RANDOM) on a drive's backing file failed: {ret}");
         }
     }
 
@@ -1364,63 +1339,6 @@ mod tests {
         VirtioBlockConfig::try_from(&block_config).unwrap_err();
     }
 
-    /// A drive's backing file is read without host readahead: a 4 KiB read of a cold file
-    /// brings in that page and not the ones after it. The file is written where the crate is
-    /// (tmpfs, often /tmp, reads ahead nothing, so the test could not fail there) and holds
-    /// bytes that do not compress (on a compressing btrfs a read loads its whole compressed
-    /// extent, readahead or not).
-    #[test]
-    fn test_disk_backing_file_has_no_readahead() {
-        use std::io::Write;
-        use std::os::unix::fs::FileExt;
-        let dir = vmm_sys_util::tempdir::TempDir::new_with_prefix(
-            std::env::current_dir().unwrap().join("readahead-test-"),
-        )
-        .unwrap();
-        let path = dir.as_path().join("disk.img");
-        let len = 8 << 20;
-        // xorshift64: bytes no compressor can shrink.
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let bytes: Vec<u8> = (0..len / 8)
-            .flat_map(|_| {
-                x ^= x << 13;
-                x ^= x >> 7;
-                x ^= x << 17;
-                x.to_le_bytes()
-            })
-            .collect();
-        let mut f = File::create(&path).unwrap();
-        f.write_all(&bytes).unwrap();
-        f.sync_all().unwrap();
-        // SAFETY: an open descriptor; drops the file's clean pages from the page cache.
-        unsafe { libc::posix_fadvise(f.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
-        drop(f);
-
-        let disk = DiskProperties::open_file(path.to_str().unwrap(), true).unwrap();
-        let mut page = [0u8; 4096];
-        disk.read_exact_at(&mut page, 0).unwrap();
-        // SAFETY: a read-only shared mapping of the open file, unmapped below.
-        let map = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                len,
-                libc::PROT_READ,
-                libc::MAP_SHARED,
-                disk.as_raw_fd(),
-                0,
-            )
-        };
-        assert_ne!(map, libc::MAP_FAILED);
-        let mut resident = vec![0u8; len / 4096];
-        // SAFETY: `map` is `len` bytes and `resident` has one byte per page of it.
-        let ret = unsafe { libc::mincore(map, len, resident.as_mut_ptr()) };
-        // SAFETY: the mapping made above.
-        unsafe { libc::munmap(map, len) };
-        assert_eq!(ret, 0);
-        let pages = resident.iter().filter(|b| *b & 1 == 1).count();
-        assert!(pages <= 2, "{pages} pages resident after one 4 KiB read");
-    }
-
     /// The system calls that the shipped seccomp filters allow the threads that serve a drive (the
     /// VMM thread, and the drive's workers when it has `num_queues`), by architecture and thread.
     fn syscalls_of_the_threads_that_serve_a_drive() -> Vec<(String, Vec<String>)> {
@@ -1446,19 +1364,16 @@ mod tests {
     }
 
     /// A drive's backing file is opened by the VMM thread when the drive is attached, and by
-    /// the drive's worker thread when a drive that runs on worker threads is patched. The
-    /// open asks the file's filesystem for its type and may advise the kernel about
-    /// readahead, so both thread categories of the shipped filters allow both calls: a
-    /// category without them ends the process at the patch.
+    /// the drive's worker thread when a drive that runs on worker threads is patched. Both
+    /// ask the file's filesystem for its type, so both thread categories of the shipped
+    /// filters allow the call: a category without it ends the process at the patch.
     #[test]
-    fn test_both_threads_that_open_a_backing_file_may_make_its_calls() {
+    fn test_both_threads_that_open_a_backing_file_may_ask_for_its_filesystem() {
         for (thread, calls) in syscalls_of_the_threads_that_serve_a_drive() {
-            for needed in ["fstatfs", "fadvise64"] {
-                assert!(
-                    calls.iter().any(|call| call == needed),
-                    "{thread}: no {needed}"
-                );
-            }
+            assert!(
+                calls.iter().any(|call| call == "fstatfs"),
+                "{thread}: no fstatfs"
+            );
         }
     }
 
@@ -1475,10 +1390,10 @@ mod tests {
         }
     }
 
-    /// Only a file that is read by asking a server keeps its readahead: FUSE and NFS, and
-    /// not the local filesystems a drive usually sits on.
+    /// A file on FUSE or NFS is read by asking a server, and one on the local filesystems
+    /// a drive usually sits on is not.
     #[test]
-    fn test_a_drive_on_fuse_or_nfs_keeps_the_hosts_readahead() {
+    fn test_only_fuse_and_nfs_reads_ask_a_server() {
         assert!(DiskProperties::reads_ask_a_server(0x6573_5546)); // FUSE
         assert!(DiskProperties::reads_ask_a_server(0x6969)); // NFS
         for local in [0x9123_683e_i64, 0xef53, 0x5846_5342, 0x0102_1994] {
