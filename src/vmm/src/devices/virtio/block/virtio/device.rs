@@ -124,8 +124,11 @@ impl DiskProperties {
         }
     }
 
-    fn arrival_of(disk_image_path: &str) -> Result<Option<Arrival>, VirtioBlockError> {
-        Arrival::beside(disk_image_path)
+    fn arrival_of(
+        disk_image_path: &str,
+        disk_size: u64,
+    ) -> Result<Option<Arrival>, VirtioBlockError> {
+        Arrival::beside(disk_image_path, disk_size)
             .map_err(|err| VirtioBlockError::BackingFile(err, disk_image_path.to_string()))
     }
 
@@ -210,7 +213,7 @@ impl DiskProperties {
 
         Ok(Self {
             file_engine,
-            arrival: Self::arrival_of(disk_image_path)?,
+            arrival: Self::arrival_of(disk_image_path, disk_size)?,
             nsectors: disk_size >> SECTOR_SHIFT,
             image_id,
         })
@@ -229,13 +232,17 @@ impl DiskProperties {
         // are parsed into engine state when they are opened (for VMDK: the descriptor
         // and its extents), and their size comes from that state rather than from the
         // size of the descriptor file, so the engine has to be rebuilt instead.
+        //
+        // The file's arrival table is opened before the engine has the file. After an error the
+        // drive keeps the file it had, with that file's table.
         let image_format = DiskImageFormat::from(&self.file_engine);
-        let disk_size = if image_format == DiskImageFormat::Raw {
+        let (arrival, disk_size) = if image_format == DiskImageFormat::Raw {
             let disk_size = Self::file_size(&disk_image_path, &mut disk_image)?;
+            let arrival = Self::arrival_of(&disk_image_path, disk_size)?;
             self.file_engine
                 .update_file_path(disk_image)
                 .map_err(VirtioBlockError::FileEngine)?;
-            disk_size
+            (arrival, disk_size)
         } else {
             let (file_engine, disk_size) = Self::from_disk_image(
                 &disk_image_path,
@@ -244,11 +251,12 @@ impl DiskProperties {
                 self.file_engine_type(),
                 image_format,
             )?;
+            let arrival = Self::arrival_of(&disk_image_path, disk_size)?;
             self.file_engine = file_engine;
-            disk_size
+            (arrival, disk_size)
         };
 
-        self.arrival = Self::arrival_of(&disk_image_path)?;
+        self.arrival = arrival;
         self.image_id = image_id;
         self.nsectors = disk_size >> SECTOR_SHIFT;
 
@@ -1646,7 +1654,10 @@ mod tests {
         );
         assert_eq!(block.config_space.topology, ConfigSpace::default().topology);
         assert_eq!(block.config_space.topology.opt_io_size, 128);
-        assert_eq!(block.config().topology, Some(ConfigSpace::default().topology));
+        assert_eq!(
+            block.config().topology,
+            Some(ConfigSpace::default().topology)
+        );
 
         assert!(DiskProperties::reads_ask_a_server(0x6573_5546)); // FUSE: no topology
         assert!(DiskProperties::reads_ask_a_server(0x6969)); // NFS: no topology
@@ -2111,7 +2122,11 @@ mod tests {
                     table.read_exact_at(&mut state, 4).unwrap();
                 }
                 disk.write_all_at(&[7; 4096], 0).unwrap();
-                let state = if arrives { arrival::PRESENT } else { arrival::FAILED };
+                let state = if arrives {
+                    arrival::PRESENT
+                } else {
+                    arrival::FAILED
+                };
                 table.write_all_at(&state.to_ne_bytes(), 4).unwrap();
             });
             simulate_queue_event(&mut block, Some(true));
@@ -2130,6 +2145,46 @@ mod tests {
             }
             std::fs::remove_file(&table_path).unwrap();
         }
+    }
+
+    /// A drive that cannot open the table of its new file keeps the old file.
+    #[test]
+    fn test_an_update_with_a_bad_table_keeps_the_file() {
+        use std::os::fd::AsRawFd;
+
+        let engine_fd = |disk: &DiskProperties| match &disk.file_engine {
+            FileEngine::Sync(engine) => engine.file().as_raw_fd(),
+            _ => unreachable!(),
+        };
+        let [old, new] = [4096, 8192].map(|size| {
+            let file = TempFile::new().unwrap();
+            file.as_file().set_len(size).unwrap();
+            file
+        });
+        let path = |file: &TempFile| file.as_path().to_str().unwrap().to_string();
+        let mut disk = DiskProperties::new(
+            &path(&old),
+            false,
+            FileEngineType::Sync,
+            DiskImageFormat::Raw,
+        )
+        .unwrap();
+        let inode = |fd| {
+            std::fs::metadata(format!("/proc/self/fd/{fd}"))
+                .unwrap()
+                .st_ino()
+        };
+        let before = inode(engine_fd(&disk));
+
+        let table = format!("{}.arriving", path(&new));
+        std::fs::write(&table, [0; 3]).unwrap();
+        disk.update(path(&new), false).unwrap_err();
+        std::fs::remove_file(&table).unwrap();
+
+        assert_eq!(inode(engine_fd(&disk)), before);
+        assert_eq!(disk.nsectors, 4096 >> SECTOR_SHIFT);
+        disk.update(path(&new), false).unwrap();
+        assert_ne!(inode(engine_fd(&disk)), before);
     }
 
     #[test]
