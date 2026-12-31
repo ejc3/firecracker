@@ -180,6 +180,9 @@ pub struct KvmVcpu {
     ///
     /// `None` if `KVM_CAP_XSAVE2` not supported.
     xsave2_size: Option<usize>,
+    /// Whether KVM has nested virtualization states: not on a host that loaded its KVM module
+    /// with nesting off, where `KVM_GET_NESTED_STATE` fails.
+    has_nested_state: bool,
 }
 
 /// Vcpu peripherals
@@ -210,6 +213,7 @@ impl KvmVcpu {
             peripherals: Default::default(),
             msrs_to_save: vm.msrs_to_save().to_vec(),
             xsave2_size: vm.xsave2_size(),
+            has_nested_state: vm.fd().check_extension_int(kvm_ioctls::Cap::NestedState) > 0,
         })
     }
 
@@ -782,8 +786,13 @@ impl KvmVcpu {
     /// and has no VMCS loaded (a Linux guest with kvm_intel loaded and no VM running) has
     /// exactly that state, and a restore that drops it leaves the guest believing it is in VMX
     /// operation while KVM does not, so its next VMX instruction faults.
+    ///
+    /// Empty where KVM has no nested states. A guest there cannot use VMX or SVM.
     fn get_nested_state(&self) -> Result<Vec<u8>, KvmVcpuError> {
         use zerocopy::IntoBytes;
+        if !self.has_nested_state {
+            return Ok(Vec::new());
+        }
         let mut buffer = KvmNestedStateBuffer::empty();
         self.fd
             .nested_state(&mut buffer)
@@ -1318,6 +1327,20 @@ pub(crate) mod tests {
         fd.nested_state(&mut buffer).unwrap();
         // SAFETY: the header is the VMX one on an Intel host (format checked by the caller).
         unsafe { buffer.hdr.vmx.vmxon_pa }
+    }
+
+    /// A KVM module loaded with nesting off refuses `KVM_GET_NESTED_STATE`.
+    #[test]
+    fn test_a_vcpu_is_saved_where_kvm_has_no_nested_states() {
+        let (vm, mut vcpu) = setup_vcpu(0x10000);
+        let has = vm.fd().check_extension_int(kvm_ioctls::Cap::NestedState) > 0;
+        assert_eq!(vcpu.has_nested_state, has);
+        assert_eq!(vcpu.save_state().unwrap().nested_state.is_empty(), !has);
+
+        vcpu.has_nested_state = false;
+        let state = vcpu.save_state().unwrap();
+        assert!(state.nested_state.is_empty());
+        vcpu.restore_state(&state).unwrap();
     }
 
     #[test]

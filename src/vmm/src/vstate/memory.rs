@@ -2718,11 +2718,10 @@ pub mod test_utils {
     /// Like `test_guest_region_alignment_and_size_huge`, a test skips when the host cannot
     /// provide its pages: this prints why and returns `None`.
     #[cfg(test)]
-    pub(crate) fn lock_free_huge_pages(pages: u64) -> Option<std::sync::MutexGuard<'static, ()>> {
-        static HUGE_PAGE_TESTS: Mutex<()> = Mutex::new(());
-        let guard = HUGE_PAGE_TESTS
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    pub(crate) fn lock_free_huge_pages(pages: u64) -> Option<std::fs::File> {
+        // A lock on a file: a test runner can give each test a process of its own.
+        let guard = std::fs::File::open("/sys/kernel/mm/hugepages/hugepages-2048kB").ok()?;
+        guard.lock().unwrap();
         let counter = |name: &str| {
             std::fs::read_to_string(format!("/sys/kernel/mm/hugepages/hugepages-2048kB/{name}"))
                 .ok()?

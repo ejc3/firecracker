@@ -12,7 +12,7 @@
 //! Every read, write and discard waits here until each piece it touches is present. A guest
 //! write therefore comes after the piece it lands in has arrived, and nothing overwrites it. A
 //! piece that failed fails the request. So does one that does not arrive within [`LIMIT`], and it
-//! is `FAILED` from then on.
+//! is `FAILED` from then on. A word that is none of these states fails the request too.
 
 use std::fs::OpenOptions;
 use std::io::{Error, ErrorKind};
@@ -50,8 +50,10 @@ pub struct Arrival {
 unsafe impl Send for Arrival {}
 
 impl Arrival {
-    /// The table beside `disk_path`, or `None` for a file that is whole.
-    pub fn beside(disk_path: &str) -> Result<Option<Self>, Error> {
+    /// The table beside the file of `disk_size` bytes at `disk_path`, or `None` for a file that is
+    /// whole. The table has a state for every piece of the file: a request for a piece that it
+    /// left out would read what is not there yet.
+    pub fn beside(disk_path: &str, disk_size: u64) -> Result<Option<Self>, Error> {
         let path = format!("{disk_path}.arriving");
         let file = match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(file) => file,
@@ -86,6 +88,14 @@ impl Arrival {
         arrival.piece = u64::from(arrival.word(0).load(Ordering::Acquire));
         if arrival.piece == 0 {
             return Err(Error::other(format!("{} has no piece size", arrival.path)));
+        }
+        let pieces = disk_size.div_ceil(arrival.piece);
+        if (arrival.words as u64 - 1) < pieces {
+            return Err(Error::other(format!(
+                "{} has {} of the file's {pieces} pieces",
+                arrival.path,
+                arrival.words - 1
+            )));
         }
         Ok(Some(arrival))
     }
@@ -125,15 +135,12 @@ impl Arrival {
                 FAILED => return Err(Error::other("it could not be fetched")),
                 MISSING => {
                     // Failing means that the state moved on: the next look sees where to.
-                    let _ = word.compare_exchange(
-                        MISSING,
-                        WANTED,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    );
+                    let _ =
+                        word.compare_exchange(MISSING, WANTED, Ordering::AcqRel, Ordering::Acquire);
                     continue;
                 }
-                _ => {}
+                WANTED => {}
+                _ => return Err(Error::other(format!("its state is {state}"))),
             }
             if started.get_or_insert_with(Instant::now).elapsed() > self.limit {
                 // The guest has seen an error, so the piece must not come after all, and the
@@ -196,13 +203,19 @@ mod tests {
     fn test_a_file_without_a_table_is_whole() {
         let dir = TempDir::new().unwrap();
         let disk = dir.as_path().join("disk");
-        assert!(Arrival::beside(disk.to_str().unwrap()).unwrap().is_none());
+        assert!(
+            Arrival::beside(disk.to_str().unwrap(), 1)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
     fn test_a_request_waits_for_every_piece_it_touches() {
         let (_dir, disk) = table(&[PRESENT, MISSING, PRESENT]);
-        let arrival = Arrival::beside(&disk).unwrap().unwrap();
+        let arrival = Arrival::beside(&disk, 3 * u64::from(PIECE))
+            .unwrap()
+            .unwrap();
         arrival.wait(0, u64::from(PIECE)).unwrap();
         let table = std::fs::File::options()
             .read(true)
@@ -227,7 +240,9 @@ mod tests {
     #[test]
     fn test_a_piece_that_does_not_come_fails_the_request() {
         let (_dir, disk) = table(&[FAILED, MISSING]);
-        let mut arrival = Arrival::beside(&disk).unwrap().unwrap();
+        let mut arrival = Arrival::beside(&disk, 2 * u64::from(PIECE))
+            .unwrap()
+            .unwrap();
         arrival.limit = Duration::from_millis(100);
         arrival.wait(0, 1).unwrap_err();
         assert_eq!(
@@ -240,5 +255,24 @@ mod tests {
             arrival.wait(u64::from(PIECE), 1).unwrap_err().kind(),
             ErrorKind::Other
         );
+    }
+
+    /// Not a wait without an end: only a `WANTED` piece can be given up on.
+    #[test]
+    fn test_a_piece_in_an_unknown_state_fails_the_request() {
+        let (_dir, disk) = table(&[7]);
+        let mut arrival = Arrival::beside(&disk, 1).unwrap().unwrap();
+        arrival.limit = Duration::ZERO;
+        let err = arrival.wait(0, 1).unwrap_err();
+        assert!(err.to_string().contains("state is 7"), "{err}");
+    }
+
+    #[test]
+    fn test_a_table_without_every_piece_is_refused() {
+        let (_dir, disk) = table(&[PRESENT, PRESENT]);
+        let size = 2 * u64::from(PIECE);
+        Arrival::beside(&disk, size).unwrap().unwrap();
+        let err = Arrival::beside(&disk, size + 1).unwrap_err();
+        assert!(err.to_string().contains("2 of the file's 3"), "{err}");
     }
 }
