@@ -2005,11 +2005,13 @@ fn runs_within(ranges: &[[u64; 2]], start: u64, end: u64) -> Vec<(u64, u64)> {
 /// or without `ranges` the holes in the file. It reads as zeros, as a hole does. The guest's
 /// first write to a free block then takes one page fault, where the mapping of the file takes one
 /// for each page, reads a page of the file and copies it. With dirty tracking KVM still maps 4 KiB
-/// at a time, but the host has the block at the first of those faults.
+/// at a time, but the host has the block at the first of those faults. A host kernel without
+/// transparent huge pages gives the fresh memory one page at a time.
 pub fn map_free_blocks(
     regions: &[GuestRegionMmap],
     ranges: Option<&[[u64; 2]]>,
 ) -> Result<(), MemoryError> {
+    let mut huge_pages = true;
     for region in regions {
         let Some(file) = region.file_offset() else {
             continue;
@@ -2046,8 +2048,16 @@ pub fn map_free_blocks(
                 )));
             }
             // SAFETY: the range was just mapped.
-            if unsafe { libc::madvise(mapped, len, libc::MADV_HUGEPAGE) } != 0 {
-                return Err(MemoryError::Madvise(io::Error::last_os_error()));
+            if huge_pages && unsafe { libc::madvise(mapped, len, libc::MADV_HUGEPAGE) } != 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EINVAL) {
+                    return Err(MemoryError::Madvise(err));
+                }
+                warn!(
+                    "the guest's free memory gets no huge pages: the host kernel has no \
+                     transparent huge pages (madvise: {err})"
+                );
+                huge_pages = false;
             }
         }
     }
@@ -3654,6 +3664,45 @@ mod tests {
         }
         assert!(contents == expected);
         assert!(std::fs::read(file.as_path()).unwrap() == expected);
+    }
+
+    /// A kernel without transparent huge pages answers the advice with EINVAL. The free blocks are
+    /// fresh memory there too.
+    #[test]
+    fn test_free_blocks_are_fresh_memory_without_huge_pages_on_the_host() {
+        const BLOCK: usize = 2 << 20;
+        let file = TempFile::new().unwrap();
+        file.as_file().set_len(2 * BLOCK as u64).unwrap();
+        let regions = [(GuestAddress(0), 2 * BLOCK)];
+        let file = File::open(file.as_path()).unwrap();
+        let memory = snapshot_file(file, &regions, false, HugePageConfig::None).unwrap();
+        // madvise with MADV_HUGEPAGE returns EINVAL, and every other call does its work: `code`,
+        // `jt`, `jf` and `k` of each instruction. 0 and 32 are where seccomp_data has the number of
+        // the call and the low half of its third argument.
+        let einval = libc::SECCOMP_RET_ERRNO | libc::EINVAL.cast_unsigned();
+        let filter: Vec<u64> = [
+            (0x20, 0, 0, 0),
+            (0x15, 0, 3, u32::try_from(libc::SYS_madvise).unwrap()),
+            (0x20, 0, 0, 32),
+            (0x15, 0, 1, libc::MADV_HUGEPAGE.cast_unsigned()),
+            (0x06, 0, 0, einval),
+            (0x06, 0, 0, libc::SECCOMP_RET_ALLOW),
+        ]
+        .map(|(code, jt, jf, k): (u64, u64, u64, u32)| {
+            code | jt << 16 | jf << 24 | u64::from(k) << 32
+        })
+        .into();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // It holds for this thread only.
+                crate::seccomp::apply_filter(&filter).unwrap();
+                map_free_blocks(&memory, None).unwrap();
+            });
+        });
+        for block in 0..2 {
+            let address = memory[0].as_ptr() as usize + block * BLOCK;
+            assert_eq!(mapped_file_at(address), "", "block {block}");
+        }
     }
 
     // Dumps guest memory mapped from a file that was then cut to half its length, as when the
