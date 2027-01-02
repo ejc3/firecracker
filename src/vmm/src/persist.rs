@@ -47,6 +47,7 @@ use crate::vmm_config::snapshot::{
     CreateSnapshotParams, LoadSnapshotParams, MemBackendType, NetworkOverride,
     SnapshotLoadHugePageConfig, SnapshotType,
 };
+use crate::vstate::copy_ahead::CopyAheadError;
 use crate::vstate::kvm::KvmState;
 use crate::vstate::memory::{
     self, BackingFileSystem, GuestMemoryState, GuestRegionMmap, GuestRegionType, MemfdBacking,
@@ -157,10 +158,12 @@ pub enum MicrovmStateError {
 pub enum CreateSnapshotError {
     /// Cannot take absent pages from base_mem_file_path: {0}
     Base(String),
-    /// Exactly one of mem_file_path and mem_map_path is required, and base_mem_file_path only with mem_file_path
+    /// Exactly one of mem_file_path and mem_map_path is required, base_mem_file_path only with mem_file_path, and marks_path only with mem_map_path
     MemoryPaths,
     /// Cannot perform {0} on the file for the memory map: {1}
     MemoryMap(&'static str, io::Error),
+    /// Cannot say which pages were written: {0}
+    Marks(#[from] CopyAheadError),
     /// Cannot get dirty bitmap: {0}
     DirtyBitmap(#[from] VmError),
     /// Cannot write memory file: {0}
@@ -212,6 +215,7 @@ pub fn create_snapshot(
         .map_err(CreateSnapshotError::MicrovmState)?;
     if params.mem_file_path.is_some() == params.mem_map_path.is_some()
         || (params.mem_map_path.is_some() && params.base_mem_file_path.is_some())
+        || (params.marks_path.is_some() && params.mem_map_path.is_none())
     {
         return Err(CreateSnapshotError::MemoryPaths);
     }
@@ -234,6 +238,10 @@ pub fn create_snapshot(
             "snapshot requires KVM".into(),
         ))
     })?;
+    // Marks taken for a caller that does not finish with them belong in this snapshot.
+    if params.marks_path.is_none() {
+        kvm_vm.give_marks_back();
+    }
     // Devices record which queue pages they wrote, but only report them to the dirty bitmap
     // when asked, to keep the data path free of contention on the bitmap.
     vmm.device_manager.commit_dirty();
@@ -254,9 +262,18 @@ pub fn create_snapshot(
 
     if let Some(mem_map_path) = &params.mem_map_path {
         // After the state, since saving a device can write to guest memory.
-        let regions = kvm_vm.guest_memory().iter().map(|region| &region.inner);
-        return write_memory_map(
-            &Handshake::new(regions, vm_info.huge_pages),
+        if let Some(marks_path) = &params.marks_path {
+            if !vmm.can_create_diff_snapshots {
+                return Err(CreateSnapshotError::Marks(CopyAheadError::Refused(
+                    "a passthrough or vhost-user device was plugged in since the first marks"
+                        .to_string(),
+                )));
+            }
+            kvm_vm.take_last_marks_to(marks_path)?;
+        }
+        return write_map_of(
+            kvm_vm,
+            vm_info.huge_pages,
             mem_map_path,
             params.sync_snapshot_files,
         );
@@ -279,6 +296,17 @@ pub fn create_snapshot(
     vmm.can_create_diff_snapshots = true;
 
     Ok(())
+}
+
+/// Writes where the memory of `vm` is in this process to the new file at `path`.
+pub(crate) fn write_map_of(
+    vm: &crate::vstate::vm::KvmVm,
+    huge_pages: HugePageConfig,
+    path: &Path,
+    sync: bool,
+) -> Result<(), CreateSnapshotError> {
+    let regions = vm.guest_memory().iter().map(|region| &region.inner);
+    write_memory_map(&Handshake::new(regions, huge_pages), path, sync)
 }
 
 /// Writes the regions of guest memory to the new file at `path`.
@@ -1603,6 +1631,7 @@ mod tests {
             snapshot_path: snapshot_file.as_path().to_path_buf(),
             mem_file_path: Some(mem_file.as_path().to_path_buf()),
             mem_map_path: None,
+            marks_path: None,
             sync_snapshot_files: false,
             base_mem_file_path: None,
         };
@@ -1645,6 +1674,7 @@ mod tests {
                 snapshot_path: path("state"),
                 mem_file_path: memory.map(path),
                 mem_map_path: map.map(path),
+                marks_path: None,
                 sync_snapshot_files: true,
                 base_mem_file_path: base.map(path),
             };
@@ -1691,6 +1721,88 @@ mod tests {
     }
 
     #[test]
+    fn test_the_last_marks_come_with_the_state_and_stay_until_given_back() {
+        use crate::vmm_config::instance_info::VmState;
+        let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
+        let path = |name: &str| dir.as_path().join(name);
+        let mut vmm = default_vmm();
+        let mut tracked = crate::vstate::vm::tests::setup_vm();
+        tracked
+            .register_dram_memory_regions(
+                crate::vstate::memory::anonymous(
+                    &[(GuestAddress(0), crate::utils::mib_to_bytes(128))],
+                    true,
+                    HugePageConfig::None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        tracked.create_vcpus(1).unwrap();
+        vmm.vm = crate::Vm::Kvm(std::sync::Arc::new(tracked));
+        let vm_info = VmInfo::from(&vmm);
+        let params = |name: &str, map: bool, marks: bool| CreateSnapshotParams {
+            snapshot_type: SnapshotType::Diff,
+            snapshot_path: path("state"),
+            mem_file_path: (!map).then(|| path(name)),
+            mem_map_path: map.then(|| path(name)),
+            marks_path: marks.then(|| path(&format!("{name}.marks"))),
+            sync_snapshot_files: false,
+            base_mem_file_path: None,
+        };
+        let page = crate::arch::host_page_size() as u64;
+        let memory = vmm.vm.as_kvm().unwrap().guest_memory().clone();
+        let has = |name: &str, number: u64| {
+            let bytes = std::fs::read(path(name)).unwrap();
+            bytes[(number / 8) as usize] >> (number % 8) & 1 == 1
+        };
+        vmm.instance_info.state = VmState::Paused;
+        assert!(matches!(
+            create_snapshot(&mut vmm, &vm_info, &params("none", false, true)),
+            Err(CreateSnapshotError::MemoryPaths)
+        ));
+        assert!(matches!(
+            create_snapshot(&mut vmm, &vm_info, &params("none", true, true)),
+            Err(CreateSnapshotError::Marks(_))
+        ));
+
+        vmm.instance_info.state = VmState::Running;
+        memory
+            .write_slice(b"first", GuestAddress(3 * page))
+            .unwrap();
+        vmm.take_marks(&crate::vmm_config::snapshot::TakeMarksParams {
+            marks_path: path("0"),
+            mem_map_path: Some(path("0.map")),
+        })
+        .unwrap();
+        memory.write_slice(b"then", GuestAddress(5 * page)).unwrap();
+        vmm.instance_info.state = VmState::Paused;
+        // As if a device whose writes are not tracked had come and gone meanwhile.
+        vmm.can_create_diff_snapshots = false;
+        let mut full = params("plugged", true, true);
+        full.snapshot_type = SnapshotType::Full;
+        assert!(matches!(
+            create_snapshot(&mut vmm, &vm_info, &full),
+            Err(CreateSnapshotError::Marks(_))
+        ));
+        vmm.can_create_diff_snapshots = true;
+        create_snapshot(&mut vmm, &vm_info, &params("1", true, true)).unwrap();
+        assert!(has("0", 3) && !has("0", 5));
+        assert!(!has("1.marks", 3) && has("1.marks", 5));
+        // The map is the same while the VM runs and when it is saved.
+        let map = |name: &str| std::fs::read(path(name)).unwrap();
+        assert_eq!(map("0.map"), map("1"));
+
+        // The VM stays. A diff of it has both pages, though they were taken.
+        create_snapshot(&mut vmm, &vm_info, &params("diff", false, false)).unwrap();
+        let diff = File::open(path("diff")).unwrap();
+        for (number, bytes) in [(3, &b"first"[..]), (5, b"then")] {
+            let mut found = vec![0; bytes.len()];
+            std::os::unix::fs::FileExt::read_exact_at(&diff, &mut found, number * page).unwrap();
+            assert_eq!(found, bytes);
+        }
+    }
+
+    #[test]
     fn test_a_base_is_refused_before_anything_is_written() {
         let dir = vmm_sys_util::tempdir::TempDir::new().unwrap();
         let path = |name: &str| dir.as_path().join(name);
@@ -1706,6 +1818,7 @@ mod tests {
             snapshot_path: path("state"),
             mem_file_path: Some(path(memory)),
             mem_map_path: None,
+            marks_path: None,
             sync_snapshot_files: false,
             base_mem_file_path: Some(path(base)),
         };

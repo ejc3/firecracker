@@ -115,13 +115,13 @@ pub struct CopyAheadStatus {
 
 /// The pages written and the pages discarded in some time, one bitmap for each region.
 #[derive(Debug, Clone)]
-struct Marks {
-    dirty: DirtyBitmap,
-    discarded: DirtyBitmap,
+pub(crate) struct Marks {
+    pub(super) dirty: DirtyBitmap,
+    pub(super) discarded: DirtyBitmap,
 }
 
 impl Marks {
-    fn add(&mut self, other: &Marks) {
+    pub(super) fn add(&mut self, other: &Marks) {
         let or = |into: &mut DirtyBitmap, from: &DirtyBitmap| {
             for (into, from) in into.iter_mut().flatten().zip(from.iter().flatten()) {
                 *into |= from;
@@ -131,7 +131,7 @@ impl Marks {
         or(&mut self.discarded, &other.discarded);
     }
 
-    fn put_back(&self, memory: &GuestMemoryMmap) {
+    pub(super) fn put_back(&self, memory: &GuestMemoryMmap) {
         memory.store_dirty_bitmap(&self.dirty);
         memory.store_discarded(&self.discarded);
     }
@@ -593,7 +593,7 @@ fn micros(since: Instant) -> u64 {
 impl KvmVm {
     /// Takes the marks of the pages written and discarded since they were last taken. No vCPU may
     /// be running.
-    fn take_marks(&self) -> Result<Marks, VmError> {
+    pub(super) fn take_marks(&self) -> Result<Marks, VmError> {
         Ok(Marks {
             dirty: self.take_dirty_bitmap()?,
             discarded: self.guest_memory().take_discarded(),
@@ -603,7 +603,7 @@ impl KvmVm {
     /// [`KvmVm::take_marks`] with the vCPUs stopped for as long as it takes, and how long that
     /// was in microseconds. The devices go on: they mark a page after they wrote it, so what
     /// they write now is in this take or in a later one.
-    fn take_marks_of_running_vm(&self) -> Result<(Marks, u64), CopyAheadError> {
+    pub(super) fn take_marks_of_running_vm(&self) -> Result<(Marks, u64), CopyAheadError> {
         let started = Instant::now();
         let marks = match self.pause_vcpus() {
             Ok(()) => self.take_marks().map_err(CopyAheadError::Marks),
@@ -634,6 +634,9 @@ impl KvmVm {
             CopyAheadState::None | CopyAheadState::Failed
         ) {
             return refuse("one was started already; cancel it first");
+        }
+        if self.has_taken_marks() {
+            return refuse("the dirty pages were taken for a caller; give them back first");
         }
         if !self.tracks_dirty_pages() {
             return refuse("the microVM does not track dirty pages");
@@ -804,6 +807,11 @@ impl KvmVm {
         })
     }
 
+    /// Whether there is a copy, in whatever state.
+    pub(super) fn copies_ahead(&self) -> bool {
+        self.copy_ahead().is_some()
+    }
+
     fn copy_ahead(&self) -> std::sync::MutexGuard<'_, Option<CopyAhead>> {
         self.common
             .copy_ahead
@@ -818,7 +826,7 @@ impl KvmVm {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::os::fd::FromRawFd;
     use std::path::PathBuf;
     use std::sync::Mutex;
@@ -878,7 +886,7 @@ mod tests {
         }
     }
 
-    fn vm(tracked: bool) -> KvmVm {
+    pub(in crate::vstate) fn vm(tracked: bool) -> KvmVm {
         let mut vm = setup_vm();
         vm.register_dram_memory_regions(
             anonymous(
@@ -896,18 +904,18 @@ mod tests {
     }
 
     /// The guest address of a page of the memory file.
-    fn page(index: usize) -> GuestAddress {
+    pub(in crate::vstate) fn page(index: usize) -> GuestAddress {
         let offset = index * host_page_size();
         assert!(offset < SIZE);
         GuestAddress((offset + if offset < SIZE / 2 { 0 } else { SIZE * 3 / 2 }) as u64)
     }
 
-    fn pages() -> usize {
+    pub(in crate::vstate) fn pages() -> usize {
         SIZE / host_page_size()
     }
 
     /// Writes a page as a device does: the bytes, and then the mark.
-    fn fill(memory: &GuestMemoryMmap, index: usize, byte: u8) {
+    pub(in crate::vstate) fn fill(memory: &GuestMemoryMmap, index: usize, byte: u8) {
         memory
             .write_slice(&vec![byte; host_page_size()], page(index))
             .unwrap();

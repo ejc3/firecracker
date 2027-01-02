@@ -9,6 +9,8 @@ pub mod copy_ahead;
 pub mod interrupts;
 /// Module with Kvm implementation.
 pub mod kvm;
+/// The pages written since they were last looked at, for a caller that copies memory itself.
+pub mod marks;
 /// Module with GuestMemory implementation.
 pub mod memory;
 /// Resolved ranges of guest memory.

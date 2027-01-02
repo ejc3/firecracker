@@ -46,7 +46,7 @@ use crate::vmm_config::net::{
 use crate::vmm_config::pmem::{PmemConfig, PmemConfigError, PmemDeviceUpdateConfig};
 use crate::vmm_config::serial::SerialConfig;
 use crate::vmm_config::snapshot::{
-    CopyAheadParams, CreateSnapshotParams, LoadSnapshotParams, SnapshotType,
+    CopyAheadParams, CreateSnapshotParams, LoadSnapshotParams, SnapshotType, TakeMarksParams,
 };
 use crate::vmm_config::vsock::{VsockConfigError, VsockDeviceConfig};
 use crate::vmm_config::{self, HotplugDeviceConfig, RateLimiterUpdate};
@@ -72,6 +72,10 @@ pub enum VmmAction {
     CreateSnapshot(CreateSnapshotParams),
     /// Copy guest memory to a snapshot's memory file while the microVM runs.
     StartCopyAhead(CopyAheadParams),
+    /// Say which pages were written since the last time, while the microVM runs.
+    TakeMarks(TakeMarksParams),
+    /// Mark those pages again.
+    GiveMarksBack,
     /// Get the state of that copy.
     GetCopyAhead,
     /// Cancel that copy.
@@ -554,6 +558,8 @@ impl<'a> PrebootApiController<'a> {
             // Operations not allowed pre-boot.
             CreateSnapshot(_)
             | StartCopyAhead(_)
+            | TakeMarks(_)
+            | GiveMarksBack
             | GetCopyAhead
             | CancelCopyAhead
             | FlushMetrics
@@ -818,6 +824,17 @@ impl RuntimeApiController {
                     .lock()
                     .expect("Poisoned lock")
                     .start_copy_ahead(&params)?;
+                Ok(VmmData::Empty)
+            }
+            TakeMarks(params) => {
+                self.vmm
+                    .lock()
+                    .expect("Poisoned lock")
+                    .take_marks(&params)?;
+                Ok(VmmData::Empty)
+            }
+            GiveMarksBack => {
+                self.vmm.lock().expect("Poisoned lock").give_marks_back();
                 Ok(VmmData::Empty)
             }
             GetCopyAhead => Ok(VmmData::CopyAhead(
@@ -1388,6 +1405,11 @@ mod tests {
         check_unsupported(preboot_request(VmmAction::GetBalloonStats));
         check_unsupported(preboot_request(VmmAction::GetCopyAhead));
         check_unsupported(preboot_request(VmmAction::CancelCopyAhead));
+        check_unsupported(preboot_request(VmmAction::GiveMarksBack));
+        check_unsupported(preboot_request(VmmAction::TakeMarks(TakeMarksParams {
+            marks_path: PathBuf::new(),
+            mem_map_path: None,
+        })));
         check_unsupported(preboot_request(VmmAction::StartCopyAhead(
             CopyAheadParams {
                 snapshot_type: SnapshotType::Full,
@@ -1426,6 +1448,7 @@ mod tests {
                 snapshot_path: PathBuf::new(),
                 mem_file_path: Some(PathBuf::new()),
                 mem_map_path: None,
+                marks_path: None,
                 sync_snapshot_files: true,
                 base_mem_file_path: None,
             },

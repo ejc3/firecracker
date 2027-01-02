@@ -6,7 +6,7 @@ use vmm::logger::{IncMetric, METRICS};
 use vmm::rpc_interface::VmmAction;
 use vmm::vmm_config::snapshot::{
     CopyAheadParams, CreateSnapshotParams, LoadSnapshotConfig, LoadSnapshotParams,
-    MemBackendConfig, MemBackendType, Vm, VmState,
+    MemBackendConfig, MemBackendType, TakeMarksParams, Vm, VmState,
 };
 
 use super::super::parsed_request::{ParsedRequest, RequestError};
@@ -33,6 +33,9 @@ pub(crate) fn parse_put_snapshot(
             "load" => parse_put_snapshot_load(body),
             "copy-ahead" => Ok(ParsedRequest::new_sync(VmmAction::StartCopyAhead(
                 serde_json::from_slice::<CopyAheadParams>(body.raw())?,
+            ))),
+            "marks" => Ok(ParsedRequest::new_sync(VmmAction::TakeMarks(
+                serde_json::from_slice::<TakeMarksParams>(body.raw())?,
             ))),
             _ => Err(RequestError::InvalidPathMethod(
                 format!("/snapshot/{}", request_type),
@@ -161,6 +164,7 @@ mod tests {
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: Some(PathBuf::from("bar")),
             mem_map_path: None,
+            marks_path: None,
             sync_snapshot_files: true,
             base_mem_file_path: None,
         };
@@ -180,6 +184,7 @@ mod tests {
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: Some(PathBuf::from("bar")),
             mem_map_path: None,
+            marks_path: None,
             sync_snapshot_files: false,
             base_mem_file_path: None,
         };
@@ -197,6 +202,7 @@ mod tests {
             snapshot_path: PathBuf::from("foo"),
             mem_file_path: Some(PathBuf::from("bar")),
             mem_map_path: None,
+            marks_path: None,
             sync_snapshot_files: true,
             base_mem_file_path: None,
         };
@@ -678,6 +684,16 @@ mod tests {
             })
         );
         parse_put_snapshot(&Body::new("{}"), Some("copy-ahead")).unwrap_err();
+
+        let marks = r#"{ "marks_path": "foo", "mem_map_path": "bar" }"#;
+        assert_eq!(
+            vmm_action_from_request(parse_put_snapshot(&Body::new(marks), Some("marks")).unwrap()),
+            VmmAction::TakeMarks(TakeMarksParams {
+                marks_path: PathBuf::from("foo"),
+                mem_map_path: Some(PathBuf::from("bar")),
+            })
+        );
+        parse_put_snapshot(&Body::new("{}"), Some("marks")).unwrap_err();
         parse_put_snapshot(&Body::new(body), None).unwrap_err();
     }
 

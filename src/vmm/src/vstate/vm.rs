@@ -35,7 +35,7 @@ use crate::pci::msix::MsixTableEntry;
 use crate::persist::CreateSnapshotError;
 use crate::vmm_config::snapshot::SnapshotType;
 use crate::vstate::bus::Bus;
-use crate::vstate::copy_ahead::CopyAhead;
+use crate::vstate::copy_ahead::{CopyAhead, Marks};
 use crate::vstate::interrupts::{InterruptError, MsixVector, MsixVectorGroup};
 use crate::vstate::kvm::Kvm;
 use crate::vstate::memory::{
@@ -103,6 +103,8 @@ pub struct VmCommon {
     pub(super) copy_ahead: Mutex<Option<CopyAhead>>,
     /// Event fd written to when a round of that copy ends.
     pub(super) copy_ahead_evt: EventFd,
+    /// Every mark that was taken for a caller and not given back.
+    pub(super) taken_marks: Mutex<Option<Marks>>,
     /// Whether KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2 is on for this VM (aarch64 only). With it,
     /// KVM_GET_DIRTY_LOG copies a slot's log and leaves the log and the write protection as
     /// they are, and [`KvmVm::take_dirty_bitmap`] empties the logs slot by slot afterwards.
@@ -238,6 +240,7 @@ impl KvmVm {
             vcpus_exit_evt,
             copy_ahead: Mutex::new(None),
             copy_ahead_evt,
+            taken_marks: Mutex::new(None),
             manual_dirty_log_protect,
             #[cfg(test)]
             fail_set_user_memory_region_in: AtomicU32::new(0),

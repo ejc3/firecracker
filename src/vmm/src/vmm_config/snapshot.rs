@@ -65,6 +65,10 @@ pub struct CreateSnapshotParams {
     /// paused process. Pages stay dirty, as nothing here has saved them.
     #[serde(default)]
     pub mem_map_path: Option<PathBuf>,
+    /// With `mem_map_path`, after marks were taken while the microVM ran: the new file for the
+    /// pages written since, the ones that saving the devices wrote included.
+    #[serde(default)]
+    pub marks_path: Option<PathBuf>,
     /// Whether to fsync the snapshot state and guest memory files.
     /// Activated virtio-block devices are always fsync'd, independently of this.
     #[serde(default = "default_sync_snapshot_files")]
@@ -86,6 +90,19 @@ pub struct CopyAheadParams {
     /// The `mem_file_path` of the snapshot that will be created: a new or empty file, or for a
     /// Diff also one that holds the guest memory of the last snapshot.
     pub mem_file_path: PathBuf,
+}
+
+/// Where to say which pages were written, while the microVM runs.
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TakeMarksParams {
+    /// The new file for the pages written or discarded since the last time: a bit for each page in
+    /// the order of a memory file, in little-endian words of 64 pages.
+    pub marks_path: PathBuf,
+    /// A new file for where guest memory is in this process, as
+    /// [`CreateSnapshotParams::mem_map_path`].
+    #[serde(default)]
+    pub mem_map_path: Option<PathBuf>,
 }
 
 /// Default value for [CreateSnapshotParams::sync_snapshot_files].

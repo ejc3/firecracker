@@ -168,7 +168,7 @@ use crate::vmm_config::machine_config::{HugePageConfig, MachineConfig};
 use crate::vmm_config::memory_hotplug::MemoryHotplugConfig;
 use crate::vmm_config::mmds::MmdsConfig;
 use crate::vmm_config::net::NetworkInterfaceConfig;
-use crate::vmm_config::snapshot::{CopyAheadParams, SnapshotType};
+use crate::vmm_config::snapshot::{CopyAheadParams, SnapshotType, TakeMarksParams};
 use crate::vmm_config::vsock::VsockDeviceConfig;
 use crate::vstate::copy_ahead::{CopyAheadError, CopyAheadStatus};
 pub use crate::vstate::kvm::Kvm;
@@ -552,8 +552,8 @@ impl Vmm {
         Ok(())
     }
 
-    /// Starts to copy guest memory to a snapshot's memory file while the microVM runs.
-    pub fn start_copy_ahead(&self, params: &CopyAheadParams) -> Result<(), CopyAheadError> {
+    /// The VM, if its written pages can be taken while it runs, for a copy ahead of a snapshot.
+    fn can_take_marks(&self) -> Result<&crate::vstate::vm::KvmVm, CopyAheadError> {
         let refuse = |why: &str| Err(CopyAheadError::Refused(why.to_string()));
         self.supports_snapshot()
             .map_err(|err| CopyAheadError::Refused(err.to_string()))?;
@@ -574,7 +574,31 @@ impl Vmm {
         if nv2_enabled() {
             return refuse("nested virtualization is enabled");
         }
-        kvm_vm.start_copy_ahead(&params.mem_file_path, params.snapshot_type)
+        Ok(kvm_vm)
+    }
+
+    /// Starts to copy guest memory to a snapshot's memory file while the microVM runs.
+    pub fn start_copy_ahead(&self, params: &CopyAheadParams) -> Result<(), CopyAheadError> {
+        self.can_take_marks()?
+            .start_copy_ahead(&params.mem_file_path, params.snapshot_type)
+    }
+
+    /// Writes the pages written since the last time to a file, while the microVM runs, and where
+    /// guest memory is to another if one is named.
+    pub fn take_marks(&self, params: &TakeMarksParams) -> Result<(), CopyAheadError> {
+        let kvm_vm = self.can_take_marks()?;
+        if let Some(path) = &params.mem_map_path {
+            persist::write_map_of(kvm_vm, self.machine_config.huge_pages, path, false)
+                .map_err(|err| CopyAheadError::Refused(err.to_string()))?;
+        }
+        kvm_vm.take_marks_to(&params.marks_path)
+    }
+
+    /// Marks again the pages that were taken, if there are any.
+    pub fn give_marks_back(&self) {
+        if let Some(kvm_vm) = self.vm.as_kvm() {
+            kvm_vm.give_marks_back();
+        }
     }
 
     /// Where that copy is.

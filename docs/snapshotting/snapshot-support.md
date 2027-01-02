@@ -476,6 +476,16 @@ the last snapshot. The request is refused without dirty page tracking, for a
 Full snapshot of a microVM restored through userfaultfd, and with huge pages,
 nested virtualization, hotpluggable memory or a device that a snapshot refuses.
 
+A caller can also copy the memory itself, from `/proc/PID/mem`.
+`PUT /snapshot/marks` with a `marks_path` writes which pages were written since
+the last time, and with a `mem_map_path` where guest memory is. Read the pages
+after each answer: one that is written meanwhile is in the next. Then pause the
+microVM and create the snapshot with `mem_map_path` and `marks_path`, which has
+the last pages, those that saving the devices wrote included. What was taken
+stays taken, also after the snapshot. If the microVM goes on,
+`DELETE /snapshot/marks` marks those pages again. Creating a snapshot without
+`marks_path` does that too.
+
 #### Syncing snapshot files
 
 The optional `sync_snapshot_files` field of the `PUT /snapshot/create` API

@@ -152,9 +152,14 @@ impl TryFrom<&Request> for ParsedRequest {
             (Method::Delete, "device-passthrough", body) => {
                 parse_unplug_passthrough_device(path_tokens.next(), body)
             }
-            (Method::Delete, "snapshot", None) if path_tokens.next() == Some("copy-ahead") => {
-                Ok(ParsedRequest::new_sync(VmmAction::CancelCopyAhead))
-            }
+            (Method::Delete, "snapshot", None) => match path_tokens.next() {
+                Some("copy-ahead") => Ok(ParsedRequest::new_sync(VmmAction::CancelCopyAhead)),
+                Some("marks") => Ok(ParsedRequest::new_sync(VmmAction::GiveMarksBack)),
+                _ => Err(RequestError::InvalidPathMethod(
+                    "snapshot".to_string(),
+                    Method::Delete,
+                )),
+            },
             (method, unknown_uri, _) => Err(RequestError::InvalidPathMethod(
                 unknown_uri.to_string(),
                 method,
@@ -974,14 +979,15 @@ pub mod tests {
 
     #[test]
     fn test_try_from_get_and_delete_copy_ahead() {
-        for (method, action) in [
-            ("GET", VmmAction::GetCopyAhead),
-            ("DELETE", VmmAction::CancelCopyAhead),
+        for (method, path, action) in [
+            ("GET", "/snapshot/copy-ahead", VmmAction::GetCopyAhead),
+            ("DELETE", "/snapshot/copy-ahead", VmmAction::CancelCopyAhead),
+            ("DELETE", "/snapshot/marks", VmmAction::GiveMarksBack),
         ] {
             let (mut sender, receiver) = UnixStream::pair().unwrap();
             let mut connection = HttpConnection::new(receiver);
             sender
-                .write_all(http_request(method, "/snapshot/copy-ahead", None).as_bytes())
+                .write_all(http_request(method, path, None).as_bytes())
                 .unwrap();
             connection.try_read().unwrap();
             let req = connection.pop_parsed_request().unwrap();

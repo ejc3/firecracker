@@ -1058,6 +1058,48 @@ paths:
           schema:
             $ref: "#/definitions/Error"
 
+  /snapshot/marks:
+    put:
+      summary:
+        Says which pages were written since the last time, while the microVM
+        runs. Post-boot only.
+      description:
+        For a caller that copies guest memory out of the Firecracker process
+        itself. A page written while it is copied is in a later answer. The
+        last pages come from /snapshot/create with marks_path. Needs dirty page
+        tracking.
+      operationId: takeMarks
+      parameters:
+        - name: body
+          in: body
+          description: Where to write the pages.
+          required: true
+          schema:
+            $ref: "#/definitions/TakeMarksParams"
+      responses:
+        204:
+          description: The pages are written
+        400:
+          description: The pages cannot be taken
+          schema:
+            $ref: "#/definitions/Error"
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+    delete:
+      summary:
+        Marks the pages again that were taken, for a later snapshot of a microVM
+        that goes on.
+      operationId: giveMarksBack
+      responses:
+        204:
+          description: No page is taken
+        default:
+          description: Internal server error
+          schema:
+            $ref: "#/definitions/Error"
+
   /snapshot/load:
     put:
       summary: Loads a snapshot. Pre-boot only.
@@ -2165,6 +2207,22 @@ definitions:
           - Diff
         description: The type of that snapshot. Full by default.
 
+  TakeMarksParams:
+    type: object
+    required:
+      - marks_path
+    properties:
+      marks_path:
+        type: string
+        description:
+          A new file for the pages, one bit for each page in the order of a
+          memory file, in little-endian words of 64 pages.
+      mem_map_path:
+        type: string
+        description:
+          A new file for where guest memory is in the Firecracker process, as
+          the mem_map_path of /snapshot/create.
+
   CopyAheadStatus:
     type: object
     required:
@@ -2224,6 +2282,12 @@ definitions:
           Save the microVM state alone, and write to this new file where guest
           memory is in the Firecracker process, as the JSON that a userfaultfd
           handler gets.
+      marks_path:
+        type: string
+        description:
+          Only with mem_map_path, and after PUT /snapshot/marks. A new file for
+          the pages written since the last answer, those that saving the devices
+          wrote included. They stay taken until DELETE /snapshot/marks.
       snapshot_path:
         type: string
         description: Path to the file that will contain the microVM state.
